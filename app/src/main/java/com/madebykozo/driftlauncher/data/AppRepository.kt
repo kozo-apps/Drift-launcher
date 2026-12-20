@@ -1,0 +1,352 @@
+package com.madebykozo.driftlauncher.data
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.LauncherActivityInfo
+import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.UserHandle
+import android.provider.MediaStore
+import android.provider.Telephony
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
+import com.madebykozo.driftlauncher.model.AppInfo
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+class AppRepository(private val context: Context) {
+
+    private val appContext: Context = context.applicationContext
+    private val launcherApps: LauncherApps? = appContext.getSystemService(LauncherApps::class.java)
+    private val packageManager: PackageManager = appContext.packageManager
+
+    private val _installedAppsFlow = MutableStateFlow<List<AppInfo>>(emptyList())
+    val installedAppsFlow: StateFlow<List<AppInfo>> = _installedAppsFlow.asStateFlow()
+
+    private val iconCache = ConcurrentHashMap<String, ImageBitmap>()
+    private val isDisposed = AtomicBoolean(false)
+    private var callbackRegistered = false
+
+    private val launcherAppsCallback = object : LauncherApps.Callback() {
+        override fun onPackageRemoved(packageName: String, user: UserHandle) {
+            iconCache.remove(packageName)
+            refreshApps()
+        }
+
+        override fun onPackageAdded(packageName: String, user: UserHandle) {
+            iconCache.remove(packageName)
+            refreshApps()
+        }
+
+        override fun onPackageChanged(packageName: String, user: UserHandle) {
+            iconCache.remove(packageName)
+            refreshApps()
+        }
+
+        override fun onPackagesAvailable(
+            packageNames: Array<out String>,
+            user: UserHandle,
+            replacing: Boolean
+        ) {
+            packageNames.forEach { iconCache.remove(it) }
+            refreshApps()
+        }
+
+        override fun onPackagesUnavailable(
+            packageNames: Array<out String>,
+            user: UserHandle,
+            replacing: Boolean
+        ) {
+            packageNames.forEach { iconCache.remove(it) }
+            refreshApps()
+        }
+    }
+
+    init {
+        registerLauncherCallback()
+        refreshApps()
+    }
+
+    fun refreshApps() {
+        val apps = queryLaunchableApps()
+        val activePackages = apps.mapTo(HashSet(apps.size)) { it.packageName }
+        iconCache.keys.removeAll { it !in activePackages }
+        _installedAppsFlow.value = apps
+    }
+
+    fun dispose() {
+        if (!isDisposed.compareAndSet(false, true)) return
+        if (callbackRegistered) {
+            runCatching { launcherApps?.unregisterCallback(launcherAppsCallback) }
+            callbackRegistered = false
+        }
+    }
+
+    fun getAppIcon(packageName: String): ImageBitmap? {
+        iconCache[packageName]?.let { return it }
+        val drawable = getAppIconDrawable(packageName) ?: return null
+        val bitmap = runCatching {
+            drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX).asImageBitmap()
+        }.getOrNull() ?: return null
+        return iconCache.putIfAbsent(packageName, bitmap) ?: bitmap
+    }
+
+    fun getAppIconDrawable(packageName: String): Drawable? {
+        val launcherDrawable = runCatching {
+            launcherApps
+                ?.getActivityList(packageName, Process.myUserHandle())
+                ?.firstOrNull()
+                ?.getBadgedIcon(0)
+        }.getOrNull()
+        if (launcherDrawable != null) return launcherDrawable
+
+        return runCatching {
+            packageManager.getApplicationIcon(packageName)
+        }.getOrNull()
+    }
+
+    fun resolveDefaultEssentialPackages(installedApps: List<AppInfo>): List<String> {
+        if (installedApps.isEmpty()) return emptyList()
+
+        val installedPackageSet = installedApps.mapTo(LinkedHashSet(installedApps.size)) {
+            it.packageName
+        }
+
+        val dialerPackage = resolveDefaultPackageForIntent(
+            intent = Intent(Intent.ACTION_DIAL),
+            installedPackages = installedPackageSet
+        )
+
+        val smsPackage = runCatching { Telephony.Sms.getDefaultSmsPackage(appContext) }
+            .getOrNull()
+            ?.takeIf { it in installedPackageSet }
+            ?: resolveDefaultPackageForIntent(
+                intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")),
+                installedPackages = installedPackageSet
+            )
+
+        val cameraPackage = resolveDefaultPackageForIntent(
+            intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE),
+            installedPackages = installedPackageSet
+        )
+
+        val essentials = ArrayList<String>(LauncherPreferences.MAX_ESSENTIAL_APPS)
+        listOfNotNull(dialerPackage, smsPackage, cameraPackage).forEach { pkg ->
+            if (pkg !in essentials && essentials.size < LauncherPreferences.MAX_ESSENTIAL_APPS) {
+                essentials.add(pkg)
+            }
+        }
+
+        if (essentials.size < LauncherPreferences.MAX_ESSENTIAL_APPS) {
+            for (app in installedApps) {
+                if (app.packageName !in essentials) {
+                    essentials.add(app.packageName)
+                    if (essentials.size >= LauncherPreferences.MAX_ESSENTIAL_APPS) {
+                        break
+                    }
+                }
+            }
+        }
+
+        return essentials
+    }
+
+    fun launchApp(app: AppInfo): Boolean {
+        if (app.packageName.isBlank()) return false
+
+        val service = launcherApps
+        if (service != null && app.activityName.isNotBlank()) {
+            val launched = runCatching {
+                service.startMainActivity(
+                    ComponentName(app.packageName, app.activityName),
+                    Process.myUserHandle(),
+                    null,
+                    null
+                )
+            }.isSuccess
+            if (launched) return true
+        }
+
+        return launchViaPackageManager(app.packageName)
+    }
+
+    fun launchPackage(packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+
+        val matchedApp = _installedAppsFlow.value.firstOrNull { it.packageName == packageName }
+        if (matchedApp != null) {
+            return launchApp(matchedApp)
+        }
+        return launchViaPackageManager(packageName)
+    }
+
+    private fun registerLauncherCallback() {
+        val service = launcherApps ?: return
+        callbackRegistered = runCatching {
+            service.registerCallback(launcherAppsCallback, Handler(Looper.getMainLooper()))
+        }.isSuccess
+    }
+
+    private fun queryLaunchableApps(): List<AppInfo> {
+        val selfPackage = appContext.packageName
+        val launcherActivities = runCatching {
+            launcherApps?.getActivityList(null, Process.myUserHandle())
+        }.getOrNull()
+
+        val rawApps = if (!launcherActivities.isNullOrEmpty()) {
+            extractFromLauncherActivities(launcherActivities, selfPackage)
+        } else {
+            extractFromPackageManager(selfPackage)
+        }
+
+        return rawApps.sortedWith(
+            compareBy<AppInfo> { it.label.lowercase(Locale.getDefault()) }
+                .thenBy { it.packageName }
+        )
+    }
+
+    private fun extractFromLauncherActivities(
+        activities: List<LauncherActivityInfo>,
+        selfPackage: String
+    ): List<AppInfo> {
+        val groupedByPackage = LinkedHashMap<String, MutableList<LauncherActivityInfo>>()
+        for (info in activities) {
+            val pkg = info.componentName.packageName
+            if (pkg.isBlank() || pkg == selfPackage) continue
+            groupedByPackage.getOrPut(pkg) { mutableListOf() }.add(info)
+        }
+
+        val result = ArrayList<AppInfo>(groupedByPackage.size)
+        for ((pkg, candidates) in groupedByPackage) {
+            val primary = if (candidates.size == 1) {
+                candidates[0]
+            } else {
+                val primaryClassName = runCatching {
+                    packageManager.getLaunchIntentForPackage(pkg)?.component?.className
+                }.getOrNull()
+                candidates.firstOrNull { it.componentName.className == primaryClassName }
+                    ?: candidates[0]
+            }
+            val label = primary.label?.toString()?.trim().orEmpty().ifBlank { pkg }
+            result.add(
+                AppInfo(
+                    packageName = pkg,
+                    label = label,
+                    activityName = primary.componentName.className
+                )
+            )
+        }
+        return result
+    }
+
+    private fun extractFromPackageManager(selfPackage: String): List<AppInfo> {
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = queryIntentActivitiesCompat(mainIntent, 0)
+        val groupedByPackage = LinkedHashMap<String, MutableList<ResolveInfo>>()
+
+        for (info in resolved) {
+            val activityInfo = info.activityInfo ?: continue
+            val pkg = activityInfo.packageName
+            if (pkg.isNullOrBlank() || pkg == selfPackage) continue
+            groupedByPackage.getOrPut(pkg) { mutableListOf() }.add(info)
+        }
+
+        val result = ArrayList<AppInfo>(groupedByPackage.size)
+        for ((pkg, candidates) in groupedByPackage) {
+            val primary = if (candidates.size == 1) {
+                candidates[0]
+            } else {
+                val primaryClassName = runCatching {
+                    packageManager.getLaunchIntentForPackage(pkg)?.component?.className
+                }.getOrNull()
+                candidates.firstOrNull { it.activityInfo?.name == primaryClassName }
+                    ?: candidates[0]
+            }
+            val activityName = primary.activityInfo?.name.orEmpty()
+            val label = runCatching { primary.loadLabel(packageManager)?.toString()?.trim() }
+                .getOrNull()
+                .orEmpty()
+                .ifBlank { pkg }
+            result.add(
+                AppInfo(
+                    packageName = pkg,
+                    label = label,
+                    activityName = activityName
+                )
+            )
+        }
+        return result
+    }
+
+    private fun resolveDefaultPackageForIntent(
+        intent: Intent,
+        installedPackages: Set<String>
+    ): String? {
+        val defaultPkg = resolveActivityCompat(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo
+            ?.packageName
+        if (defaultPkg != null && defaultPkg != ANDROID_RESOLVER_PACKAGE && defaultPkg in installedPackages) {
+            return defaultPkg
+        }
+
+        return queryIntentActivitiesCompat(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            .asSequence()
+            .mapNotNull { it.activityInfo?.packageName }
+            .firstOrNull { it != ANDROID_RESOLVER_PACKAGE && it in installedPackages }
+    }
+
+    private fun resolveActivityCompat(intent: Intent, flags: Int): ResolveInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.resolveActivity(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.resolveActivity(intent, flags)
+            }
+        }.getOrNull()
+    }
+
+    private fun queryIntentActivitiesCompat(intent: Intent, flags: Int): List<ResolveInfo> {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentActivities(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(flags.toLong())
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentActivities(intent, flags)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun launchViaPackageManager(packageName: String): Boolean {
+        return runCatching {
+            val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return false
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(launchIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    companion object {
+        private const val ICON_SIZE_PX = 128
+        private const val ANDROID_RESOLVER_PACKAGE = "android"
+    }
+}

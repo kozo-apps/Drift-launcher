@@ -1,0 +1,84 @@
+# Drift Launcher — Agent & Architecture Invariants
+
+Drift Launcher is a minimalist, intentional Android home launcher built with Kotlin, Jetpack Compose, and Material 3.
+
+## Hard Invariants (DO NOT BREAK)
+
+### Identity & Versioning
+- **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
+- **`namespace`**: `com.madebykozo.driftlauncher`
+- **`versionCode`**: starts at `1`; **strictly increment** by at least 1 for every release.
+- **`versionName`**: starts at `"0.1.0-alpha.1"` (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+
+### SDK & Toolchain Targets
+- **`minSdk = 26`** — do not lower or raise without an explicit user request.
+- **`compileSdk = 36`**, **`targetSdk = 36`**
+- **Java / Kotlin JVM target**: Java 17 (`JavaVersion.VERSION_17`, `JvmTarget.JVM_17`).
+- **Gradle wrapper**: `8.13` (`./gradlew`).
+- **Pinned versions** live exclusively in `gradle/libs.versions.toml` (AGP `8.13.2`, Kotlin `2.2.21`, Compose BOM `2026.06.01`, `material3:1.5.0-alpha18`, `graphics-shapes:1.1.0`, `datastore-preferences:1.3.0`, `activity-compose:1.13.1`, `core-ktx:1.18.0`, `lifecycle-runtime-{ktx,compose}:2.10.0`, `junit:4.13.2`).
+
+### DataStore Preferences Schema (Pinned)
+- **Preferences file name**: `drift_launcher_prefs`
+- **Pinned key names** (do not rename without a migration):
+  - `theme_mode`
+  - `aggressiveness`
+  - `home_packages`
+  - `essential_packages`
+  - `restricted_packages`
+  - `challenge_type`
+  - `saved_widgets`
+
+### CI Metadata Schema (`meta.json`) (Pinned)
+CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and cross-checks it against the built APK via `aapt2 dump badging`. Exact pinned schema:
+```json
+{
+  "packageName": "com.madebykozo.driftlauncher",
+  "versionCode": 1,
+  "versionName": "0.1.0-alpha.1",
+  "buildType": "debug"
+}
+```
+Required top-level keys: `packageName` (string), `versionCode` (integer), `versionName` (string), `buildType` (string).
+
+### Required `AndroidManifest.xml` Declarations
+- Permissions:
+  - `android.permission.QUERY_ALL_PACKAGES` with `tools:ignore="QueryAllPackagesPermission"`
+  - `android.permission.PACKAGE_USAGE_STATS` with `tools:ignore="ProtectedPermissions"`
+- `MainActivity`:
+  - `android:exported="true"`
+  - `android:launchMode="singleTask"`
+  - `android:clearTaskOnLaunch="true"`
+  - `android:stateNotNeeded="true"`
+  - `android:windowSoftInputMode="adjustResize"`
+  - `<intent-filter>` with `action.MAIN` and categories `HOME`, `DEFAULT`, and `LAUNCHER`.
+
+### Debug APK Build & Signing Policy
+- CI (`.github/workflows/debug-apk.yml`) runs `./gradlew testDebugUnitTest assembleDebug` using the standard `debug` build type.
+- **In-place upgrade caveat**: GitHub Actions runners generate an ephemeral debug keystore on every run. Consequently, APKs produced by separate CI runs have different signing certificates and **cannot be installed as in-place upgrades over one another** (uninstall first, or configure a persistent signing keystore secret in CI before distributing upgradeable builds).
+
+### App Widget Binding Rule
+- **NEVER** declare or request `android.permission.BIND_APPWIDGET` as a normal runtime permission. `BIND_APPWIDGET` is a signature/privileged permission unavailable to third-party launchers.
+- Always allocate and bind widgets through `AppWidgetHost.allocateAppWidgetId()`, `AppWidgetManager.bindAppWidgetIdIfAllowed(appWidgetId, provider)`, and—when not yet allowed—launching the system consent intent `AppWidgetManager.ACTION_APPWIDGET_BIND` via Activity Result APIs.
+
+---
+
+## Shared Contracts
+
+Core domain models live in `app/src/main/java/com/madebykozo/driftlauncher/model/Models.kt`:
+- Enums: `ThemeMode` (`AMOLED_DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`)
+- Data classes: `AppInfo`, `SavedWidget`, `LauncherSettings`
+- Challenge hierarchy: `sealed interface ChallengeQuestion`, `MathQuestion`, `CodingMcqQuestion`
+
+---
+
+## Module Ownership Table (Tracks 1–6 + Integration)
+
+| Track | Agent / Focus | Owned Files / Packages |
+| --- | --- | --- |
+| **Track 1** | `@foundation` — Build, Manifest, Models, CI | `AGENTS.md`, `.gitignore`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `gradle/libs.versions.toml`, Gradle wrapper (`gradlew*`, `gradle/wrapper/*`), `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `app/src/main/res/**`, `model/Models.kt`, `.github/workflows/debug-apk.yml` |
+| **Track 2** | `@data-usage` — Data & Usage Services | `data/LauncherPreferences.kt` (`drift_launcher_prefs`), `data/AppRepository.kt`, `data/UsageStatsRepository.kt` |
+| **Track 3** | `@physics-challenges` — Pure-Kotlin Domain & Tests | `domain/FloatingPhysicsEngine.kt`, `domain/SearchWavyMotion.kt`, `domain/ChallengeGenerator.kt`, plus JVM JUnit 4 tests in `app/src/test/java/com/madebykozo/driftlauncher/domain/` |
+| **Track 4** | `@theme-morph` — M3 Expressive Theme & Morph Bar | `ui/theme/Theme.kt`, `ui/theme/ExpressiveIconShapes.kt`, `ui/morph/MorphingActionBar.kt` |
+| **Track 5** | `@home-search` — Home, Search & Challenge UI | `ui/home/HomeScreen.kt`, `ui/home/ChallengeDialog.kt`, `ui/search/SearchScreen.kt` |
+| **Track 6** | `@widgets-settings` — Widgets Host & Settings UI | `ui/widgets/WidgetHostController.kt`, `ui/widgets/WidgetPage.kt`, `ui/settings/SettingsScreen.kt` |
+| **Integration** | App Entry & Verification | `MainActivity.kt` & root orchestration integrating Tracks 1–6, full `./gradlew testDebugUnitTest assembleDebug` verification |

@@ -1,0 +1,144 @@
+package com.madebykozo.driftlauncher
+
+import android.app.role.RoleManager
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import com.madebykozo.driftlauncher.data.AppRepository
+import com.madebykozo.driftlauncher.data.LauncherPreferences
+import com.madebykozo.driftlauncher.data.UsageStatsRepository
+import com.madebykozo.driftlauncher.ui.widgets.WidgetHostController
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var preferences: LauncherPreferences
+    private lateinit var appRepository: AppRepository
+    private lateinit var usageStatsRepository: UsageStatsRepository
+    private lateinit var widgetHostController: WidgetHostController
+
+    private var resumeTick by mutableIntStateOf(0)
+    private var homePressTick by mutableIntStateOf(0)
+
+    private val homeRoleLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        // Role result handled by system; nothing additional required.
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applySystemBarStyle(darkTheme = true)
+
+        preferences = LauncherPreferences(applicationContext)
+        appRepository = AppRepository(applicationContext)
+        usageStatsRepository = UsageStatsRepository(applicationContext)
+        widgetHostController = WidgetHostController(this)
+
+        setContent {
+            LauncherRoot(
+                preferences = preferences,
+                appRepository = appRepository,
+                usageStatsRepository = usageStatsRepository,
+                widgetHostController = widgetHostController,
+                resumeTick = resumeTick,
+                homePressTick = homePressTick,
+                onOpenUsageAccessSettings = ::openUsageAccessSettings,
+                onRequestDefaultHomeLauncher = ::requestDefaultHomeLauncher,
+                onDarkThemeChanged = ::applySystemBarStyle
+            )
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        widgetHostController.startListening()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        appRepository.refreshApps()
+        resumeTick++
+    }
+
+    override fun onStop() {
+        super.onStop()
+        widgetHostController.stopListening()
+    }
+
+    override fun onDestroy() {
+        appRepository.dispose()
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.hasCategory(Intent.CATEGORY_HOME) || intent.action == Intent.ACTION_MAIN) {
+            homePressTick++
+        }
+    }
+
+    private fun applySystemBarStyle(darkTheme: Boolean) {
+        val barStyle = if (darkTheme) {
+            SystemBarStyle.dark(Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(
+            statusBarStyle = barStyle,
+            navigationBarStyle = barStyle
+        )
+    }
+
+    private fun openUsageAccessSettings() {
+        val intent = usageStatsRepository.createUsageAccessSettingsIntent()
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                // Ignore if device has no settings handler.
+            }
+        }
+    }
+
+    private fun requestDefaultHomeLauncher() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = getSystemService(RoleManager::class.java)
+            if (roleManager != null &&
+                roleManager.isRoleAvailable(RoleManager.ROLE_HOME) &&
+                !roleManager.isRoleHeld(RoleManager.ROLE_HOME)
+            ) {
+                try {
+                    homeRoleLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME))
+                    return
+                } catch (_: ActivityNotFoundException) {
+                    // Fall through to ACTION_HOME_SETTINGS.
+                } catch (_: SecurityException) {
+                    // Fall through to ACTION_HOME_SETTINGS.
+                }
+            }
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                // Ignore if device has no home settings activity.
+            }
+        }
+    }
+}
