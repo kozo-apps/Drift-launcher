@@ -81,6 +81,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -97,7 +98,7 @@ import kotlinx.coroutines.withContext
 private const val MIN_WIDGET_HEIGHT_DP = 120
 private const val MAX_WIDGET_HEIGHT_DP = 520
 private const val WIDGET_HEIGHT_STEP_DP = 40
-private val BOTTOM_MORPH_BAR_CLEARANCE = 112.dp
+private val BOTTOM_MORPH_BAR_CLEARANCE = 128.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -212,7 +213,9 @@ fun WidgetPage(
     }
 
     Box(
-        modifier = modifier.fillMaxSize()
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Transparent)
     ) {
         if (orderedWidgets.isEmpty()) {
             EmptyWidgetCanvas(

@@ -1,15 +1,17 @@
 package com.madebykozo.driftlauncher.ui.search
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,20 +45,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
@@ -65,14 +74,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.madebykozo.driftlauncher.domain.SearchWavyMotion
 import com.madebykozo.driftlauncher.model.AppInfo
+import com.madebykozo.driftlauncher.model.HomePinResult
+import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 private val SEARCH_ICON_SIZE = 56.dp
+private val SEARCH_ICON_BOX_SIZE = 64.dp
+private const val MAX_HOME_APPS = 6
 private const val FEEDBACK_DURATION_MS = 2000L
+private const val HOLD_START_DELAY_MS = 70L
+private const val HOLD_TOGGLE_MS = 500L
+private const val TAP_MAX_DURATION_MS = 240L
+private const val HOLD_EXPAND_SCALE = 1.2f
 
 @Composable
 fun SearchScreen(
@@ -81,18 +100,26 @@ fun SearchScreen(
     searchQuery: String,
     getAppIcon: (String) -> ImageBitmap?,
     onAppTap: (AppInfo) -> Unit,
-    onAppLongPressAddToHome: (AppInfo) -> Boolean,
+    onToggleHomeApp: (AppInfo) -> HomePinResult,
+    onTouchWarpChanged: (position: Offset?, intensity: Float) -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val maxRadiusPx = with(density) { SearchWavyMotion.MAX_RADIUS_DP.dp.toPx() }
+    val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
 
     val trimmedQuery = searchQuery.trim()
-    val filteredApps = remember(allApps, trimmedQuery) {
+    val homePackageSet = remember(homePackages) { homePackages.toSet() }
+    val appsByPackage = remember(allApps) { allApps.associateBy { it.packageName } }
+
+    // Empty query shows only apps currently on the Main screen (up to 6).
+    // Non-empty query filters across all installed apps (never auto-opening on 1 match).
+    val displayedApps = remember(allApps, appsByPackage, homePackages, trimmedQuery) {
         if (trimmedQuery.isEmpty()) {
-            allApps
+            homePackages
+                .mapNotNull { pkg -> appsByPackage[pkg] }
+                .take(MAX_HOME_APPS)
         } else {
             allApps.filter { app ->
                 app.label.contains(trimmedQuery, ignoreCase = true) ||
@@ -100,7 +127,6 @@ fun SearchScreen(
             }
         }
     }
-    val homePackageSet = remember(homePackages) { homePackages.toSet() }
 
     var timeSeconds by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) {
@@ -128,6 +154,12 @@ fun SearchScreen(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnTouchWarpChanged(null, 0f)
+        }
+    }
+
     val bottomClearanceInsets = WindowInsets.navigationBars
         .union(WindowInsets.ime)
         .only(WindowInsetsSides.Bottom)
@@ -135,7 +167,7 @@ fun SearchScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.72f))
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Top bar respecting status bar and display cutout
@@ -153,19 +185,21 @@ fun SearchScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (trimmedQuery.isEmpty()) "All Apps" else "Search Results",
+                        text = if (trimmedQuery.isEmpty()) {
+                            "On Main screen (${displayedApps.size}/$MAX_HOME_APPS)"
+                        } else {
+                            "Results (${displayedApps.size})"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onBackground
                     )
-                    val countText = if (trimmedQuery.isEmpty()) {
-                        "${filteredApps.size} installed · hold to pin"
-                    } else {
-                        val noun = if (filteredApps.size == 1) "match" else "matches"
-                        "${filteredApps.size} $noun"
-                    }
                     Text(
-                        text = countText,
+                        text = if (trimmedQuery.isEmpty()) {
+                            "Type to search all apps • Hold to remove"
+                        } else {
+                            "Tap to open • Hold to pin or remove"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -180,18 +214,18 @@ fun SearchScreen(
                 }
             }
 
-            if (filteredApps.isEmpty()) {
+            if (displayedApps.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .windowInsetsPadding(bottomClearanceInsets)
-                        .padding(start = 32.dp, end = 32.dp, bottom = 88.dp),
+                        .padding(start = 32.dp, end = 32.dp, bottom = 116.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = if (trimmedQuery.isEmpty()) {
-                            "No launchable apps found"
+                            "No apps on Main screen yet\nType below to search all apps"
                         } else {
                             "No apps match \"$trimmedQuery\""
                         },
@@ -211,34 +245,38 @@ fun SearchScreen(
                         start = 12.dp,
                         end = 12.dp,
                         top = 10.dp,
-                        bottom = 96.dp
+                        bottom = 116.dp
                     ),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     itemsIndexed(
-                        items = filteredApps,
+                        items = displayedApps,
                         key = { _, app -> app.packageName }
                     ) { index, app ->
                         val isPinnedToHome = app.packageName in homePackageSet
                         SearchAppGridItem(
                             app = app,
-                            index = index,
+                            shapeIndex = index,
                             isPinnedToHome = isPinnedToHome,
+                            showHomeBadge = isPinnedToHome && trimmedQuery.isNotEmpty(),
                             icon = getAppIcon(app.packageName),
                             maxRadiusPx = maxRadiusPx,
                             timeSecondsProvider = { timeSeconds },
-                            onClick = { onAppTap(app) },
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (isPinnedToHome) {
-                                    showFeedback("${app.label} is already on Home")
-                                } else {
-                                    val added = onAppLongPressAddToHome(app)
-                                    if (added) {
-                                        showFeedback("Added ${app.label} to Home")
-                                    } else {
-                                        showFeedback("Home is full (max 6 apps)")
+                            onTouchWarpChanged = latestOnTouchWarpChanged,
+                            onTap = { onAppTap(app) },
+                            onHoldToggleComplete = {
+                                when (onToggleHomeApp(app)) {
+                                    HomePinResult.ADDED -> {
+                                        showFeedback("Added ${app.label} to Main screen")
+                                    }
+
+                                    HomePinResult.REMOVED -> {
+                                        showFeedback("Removed ${app.label} from Main screen")
+                                    }
+
+                                    HomePinResult.FULL -> {
+                                        showFeedback("Main screen is full (max $MAX_HOME_APPS apps)")
                                     }
                                 }
                             }
@@ -248,7 +286,7 @@ fun SearchScreen(
             }
         }
 
-        // Floating feedback pill positioned above the persistent white MorphingActionBar
+        // Floating confirmation pill positioned cleanly above the enlarged white MorphingActionBar
         AnimatedVisibility(
             visible = feedbackMessage != null,
             enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
@@ -256,7 +294,7 @@ fun SearchScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .windowInsetsPadding(bottomClearanceInsets)
-                .padding(bottom = 84.dp, start = 24.dp, end = 24.dp)
+                .padding(bottom = 104.dp, start = 24.dp, end = 24.dp)
         ) {
             feedbackMessage?.let { text ->
                 Surface(
@@ -278,60 +316,182 @@ fun SearchScreen(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SearchAppGridItem(
     app: AppInfo,
-    index: Int,
+    shapeIndex: Int,
     isPinnedToHome: Boolean,
+    showHomeBadge: Boolean,
     icon: ImageBitmap?,
     maxRadiusPx: Float,
     timeSecondsProvider: () -> Float,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onTouchWarpChanged: (Offset?, Float) -> Unit,
+    onTap: () -> Unit,
+    onHoldToggleComplete: () -> Unit
 ) {
-    val itemShape = RoundedCornerShape(18.dp)
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val seed = remember(app.packageName) { app.packageName.hashCode() }
+
+    var itemCenterInRoot by remember { mutableStateOf<Offset?>(null) }
+    var isHeld by remember { mutableStateOf(false) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+
+    val holdScale by animateFloatAsState(
+        targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
+        animationSpec = spring(dampingRatio = 0.68f, stiffness = 420f),
+        label = "search_hold_scale"
+    )
+
+    val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnHoldToggleComplete by rememberUpdatedState(onHoldToggleComplete)
+
+    DisposableEffect(app.packageName) {
+        onDispose {
+            if (isHeld || holdProgress > 0f) {
+                isHeld = false
+                holdProgress = 0f
+                latestOnTouchWarpChanged(null, 0f)
+            }
+        }
+    }
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
+            .zIndex(if (isHeld) 10f else 0f)
             .fillMaxWidth()
-            .clip(itemShape)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
-            )
+            .pointerInput(app.packageName) {
+                val maxDragPx = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downUptimeMs = down.uptimeMillis
+                    var completed = false
+                    var releasedOrCancelled = false
+                    var cancelledByDrag = false
+
+                    val rampJob = scope.launch {
+                        delay(HOLD_START_DELAY_MS)
+                        if (releasedOrCancelled) return@launch
+
+                        isHeld = true
+                        holdProgress = 0f
+                        itemCenterInRoot?.let { center ->
+                            latestOnTouchWarpChanged(center, 0.35f)
+                        }
+
+                        val startNanos = withFrameNanos { it }
+                        val rampDurationNanos =
+                            (HOLD_TOGGLE_MS - HOLD_START_DELAY_MS).coerceAtLeast(1L) * 1_000_000L
+
+                        while (isActive && !releasedOrCancelled) {
+                            val progress = withFrameNanos { frameNanos ->
+                                ((frameNanos - startNanos).toFloat() / rampDurationNanos.toFloat())
+                                    .coerceIn(0f, 1f)
+                            }
+                            if (releasedOrCancelled) break
+                            holdProgress = progress
+                            itemCenterInRoot?.let { center ->
+                                latestOnTouchWarpChanged(center, 0.35f + 0.65f * progress)
+                            }
+                            if (progress >= 1f) {
+                                completed = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                latestOnTouchWarpChanged(null, 0f)
+                                isHeld = false
+                                holdProgress = 0f
+                                latestOnHoldToggleComplete()
+                                break
+                            }
+                        }
+                    }
+
+                    var releaseUptimeMs = downUptimeMs
+                    try {
+                        while (!completed) {
+                            val event = awaitPointerEvent()
+                            val activeChange = event.changes.firstOrNull { it.id == down.id }
+                            if (activeChange == null) {
+                                cancelledByDrag = true
+                                break
+                            }
+                            if (!activeChange.pressed) {
+                                releaseUptimeMs = activeChange.uptimeMillis
+                                if (activeChange.isConsumed) {
+                                    cancelledByDrag = true
+                                }
+                                break
+                            }
+                            val dragDistance = (activeChange.position - down.position).getDistance()
+                            if (activeChange.isConsumed || dragDistance > maxDragPx) {
+                                cancelledByDrag = true
+                                break
+                            }
+                        }
+                    } finally {
+                        releasedOrCancelled = true
+                        rampJob.cancel()
+                        if (!completed) {
+                            val wasEngagedHold = isHeld || holdProgress > 0f
+                            isHeld = false
+                            holdProgress = 0f
+                            if (wasEngagedHold) {
+                                latestOnTouchWarpChanged(null, 0f)
+                            }
+                            val pressDurationMs = (releaseUptimeMs - downUptimeMs).coerceAtLeast(0L)
+                            if (!cancelledByDrag && pressDurationMs <= TAP_MAX_DURATION_MS) {
+                                latestOnTap()
+                            }
+                        }
+                    }
+                }
+            }
             .padding(horizontal = 4.dp, vertical = 8.dp)
             .semantics {
                 contentDescription = if (isPinnedToHome) {
-                    "${app.label}, pinned to Home"
+                    "${app.label}, on Main screen, hold to remove"
                 } else {
-                    app.label
+                    "${app.label}, hold to add to Main screen"
                 }
             }
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(SEARCH_ICON_SIZE + 8.dp)
+                .size(SEARCH_ICON_BOX_SIZE)
+                .onGloballyPositioned { coords ->
+                    itemCenterInRoot = coords.boundsInRoot().center
+                }
                 .graphicsLayer {
                     val offset = SearchWavyMotion.computeOffset(
-                        index = index,
+                        index = shapeIndex,
                         timeSeconds = timeSecondsProvider(),
                         maxRadiusPx = maxRadiusPx,
                         seed = seed
                     )
-                    translationX = offset.dx
-                    translationY = offset.dy
+                    val motionScale = 1f - holdProgress
+                    translationX = offset.dx * motionScale
+                    translationY = offset.dy * motionScale
+                    scaleX = holdScale
+                    scaleY = holdScale
                 }
         ) {
             ExpressiveAppIcon(
                 icon = icon,
                 label = app.label,
-                shapeIndex = index,
+                shapeIndex = shapeIndex,
                 size = SEARCH_ICON_SIZE
             )
+
+            if (isHeld || holdProgress > 0f) {
+                ShapeProgressRing(
+                    shapeIndex = shapeIndex,
+                    progress = holdProgress,
+                    strokeWidth = 4.dp,
+                    modifier = Modifier.matchParentSize()
+                )
+            }
 
             if (isPinnedToHome) {
                 Box(
@@ -361,5 +521,21 @@ private fun SearchAppGridItem(
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth()
         )
+
+        if (showHomeBadge) {
+            Spacer(modifier = Modifier.height(3.dp))
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Text(
+                    text = "On Home",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                )
+            }
+        }
     }
 }

@@ -1,11 +1,12 @@
 package com.madebykozo.driftlauncher.domain
 
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.cos
+import com.madebykozo.driftlauncher.model.GridAppState
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.hypot
-import kotlin.math.sin
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.random.Random
 
 data class ArenaBounds(
@@ -14,6 +15,7 @@ data class ArenaBounds(
     val topExclusionPx: Float,
     val bottomExclusionPx: Float,
     val iconSizePx: Float,
+    val gridSpacingPx: Float,
     val paddingPx: Float = 16f
 ) {
     val minX: Float
@@ -27,26 +29,98 @@ data class ArenaBounds(
 
     val maxY: Float
         get() = (heightPx - bottomExclusionPx - paddingPx - iconSizePx).coerceAtLeast(minY)
-}
 
-data class FloatingIconState(
-    val packageName: String,
-    val x: Float,
-    val y: Float,
-    val vx: Float,
-    val vy: Float,
-    val lastEvadeTimeMs: Long = 0L,
-    val evadeCount: Int = 0,
-    val shakeTrigger: Long = 0L
-)
+    fun cellCenterX(col: Int): Float = (col + 0.5f) * safeGridSpacingPx()
+
+    fun cellCenterY(row: Int): Float = (row + 0.5f) * safeGridSpacingPx()
+
+    fun cellTopLeftX(col: Int): Float = cellCenterX(col) - iconSizePx * 0.5f
+
+    fun cellTopLeftY(row: Int): Float = cellCenterY(row) - iconSizePx * 0.5f
+
+    fun validColumnRange(): IntRange {
+        val spacing = safeGridSpacingPx()
+        val halfIcon = iconSizePx * 0.5f
+        val leftLimit = paddingPx + halfIcon
+        val rightLimit = widthPx - paddingPx - halfIcon
+        if (!leftLimit.isFinite() || !rightLimit.isFinite() || rightLimit < leftLimit) {
+            return IntRange.EMPTY
+        }
+        val rawMin = ceil(((leftLimit / spacing) - 0.5f).toDouble() - CELL_EPS).toInt().coerceAtLeast(0)
+        val rawMax = floor(((rightLimit / spacing) - 0.5f).toDouble() + CELL_EPS).toInt()
+        if (rawMin > rawMax) return IntRange.EMPTY
+
+        var start = rawMin
+        while (start <= rawMax && !isColStrictlyInside(start)) start++
+        var end = rawMax
+        while (end >= start && !isColStrictlyInside(end)) end--
+        return if (start <= end) start..end else IntRange.EMPTY
+    }
+
+    fun validRowRange(): IntRange {
+        val spacing = safeGridSpacingPx()
+        val halfIcon = iconSizePx * 0.5f
+        val topLimit = topExclusionPx + paddingPx + halfIcon
+        val bottomLimit = heightPx - bottomExclusionPx - paddingPx - halfIcon
+        if (!topLimit.isFinite() || !bottomLimit.isFinite() || bottomLimit < topLimit) {
+            return IntRange.EMPTY
+        }
+        val rawMin = ceil(((topLimit / spacing) - 0.5f).toDouble() - CELL_EPS).toInt().coerceAtLeast(0)
+        val rawMax = floor(((bottomLimit / spacing) - 0.5f).toDouble() + CELL_EPS).toInt()
+        if (rawMin > rawMax) return IntRange.EMPTY
+
+        var start = rawMin
+        while (start <= rawMax && !isRowStrictlyInside(start)) start++
+        var end = rawMax
+        while (end >= start && !isRowStrictlyInside(end)) end--
+        return if (start <= end) start..end else IntRange.EMPTY
+    }
+
+    fun isCellValid(col: Int, row: Int): Boolean =
+        col >= 0 && row >= 0 && isColStrictlyInside(col) && isRowStrictlyInside(row)
+
+    internal fun fallbackCell(): Pair<Int, Int> {
+        val spacing = safeGridSpacingPx()
+        val centerCol = (((widthPx * 0.5f) / spacing) - 0.5f).roundToInt().coerceAtLeast(0)
+        val playableCenterY = (topExclusionPx + (heightPx - bottomExclusionPx)) * 0.5f
+        val centerRow = ((playableCenterY / spacing) - 0.5f).roundToInt().coerceAtLeast(0)
+        return centerCol to centerRow
+    }
+
+    internal fun safeGridSpacingPx(): Float =
+        if (gridSpacingPx.isFinite() && gridSpacingPx > 1e-3f) gridSpacingPx else 1f
+
+    private fun isColStrictlyInside(col: Int): Boolean {
+        val x = cellTopLeftX(col)
+        return x >= paddingPx && x + iconSizePx <= widthPx - paddingPx
+    }
+
+    private fun isRowStrictlyInside(row: Int): Boolean {
+        val y = cellTopLeftY(row)
+        return y >= topExclusionPx + paddingPx &&
+            y + iconSizePx <= heightPx - bottomExclusionPx - paddingPx
+    }
+
+    companion object {
+        private const val CELL_EPS = 1e-6
+    }
+}
 
 class FloatingPhysicsEngine(
     private val random: Random = Random.Default
 ) {
-    private val states = LinkedHashMap<String, FloatingIconState>()
-    private val nextWanderTimeMs = HashMap<String, Long>()
+    private val bodies = LinkedHashMap<String, GridAppBody>()
+    private var lastBounds: ArenaBounds? = null
+    private var lastKnownNowMs: Long = 0L
 
-    fun syncApps(packageNames: List<String>, bounds: ArenaBounds): List<FloatingIconState> {
+    fun syncApps(
+        packageNames: List<String>,
+        bounds: ArenaBounds,
+        nowMs: Long = 0L
+    ): List<GridAppState> {
+        lastBounds = bounds
+        if (nowMs > 0L) lastKnownNowMs = nowMs
+
         val targetPackages = packageNames
             .asSequence()
             .filter { it.isNotBlank() }
@@ -54,65 +128,166 @@ class FloatingPhysicsEngine(
             .take(MAX_FLOATING_APPS)
             .toList()
 
-        val updated = LinkedHashMap<String, FloatingIconState>(targetPackages.size)
+        val validCells = enumerateValidCells(bounds)
+        val retained = LinkedHashMap<String, GridAppBody>(targetPackages.size)
+        val occupiedCells = ArrayList<Pair<Int, Int>>(targetPackages.size)
 
-        // Retain existing tracked apps first (clamped to current bounds) so newly spawned
-        // icons can space themselves away from already-positioned icons.
+        // Retain existing apps whose anchor cell is still valid and non-overlapping.
         for (pkg in targetPackages) {
-            val existing = states[pkg]
-            if (existing != null) {
-                val safeX = sanitize(existing.x, bounds.minX).coerceIn(bounds.minX, bounds.maxX)
-                val safeY = sanitize(existing.y, bounds.minY).coerceIn(bounds.minY, bounds.maxY)
-                val safeVx = sanitize(existing.vx, 0f)
-                val safeVy = sanitize(existing.vy, 0f)
-                updated[pkg] = existing.copy(x = safeX, y = safeY, vx = safeVx, vy = safeVy)
+            val existing = bodies[pkg] ?: continue
+            if (bounds.isCellValid(existing.gridCol, existing.gridRow) &&
+                isCellNonOverlapping(existing.gridCol, existing.gridRow, occupiedCells, bounds)
+            ) {
+                val anchorX = bounds.cellTopLeftX(existing.gridCol)
+                val anchorY = bounds.cellTopLeftY(existing.gridRow)
+                if (existing.isMoving) {
+                    val curInBounds = isTopLeftInsideBounds(existing.currentX, existing.currentY, bounds)
+                    if (curInBounds) {
+                        existing.targetX = anchorX
+                        existing.targetY = anchorY
+                    } else {
+                        existing.currentX = anchorX
+                        existing.currentY = anchorY
+                        existing.startX = anchorX
+                        existing.startY = anchorY
+                        existing.targetX = anchorX
+                        existing.targetY = anchorY
+                        existing.isMoving = false
+                    }
+                } else if (!existing.isHeld) {
+                    existing.currentX = anchorX
+                    existing.currentY = anchorY
+                    existing.startX = anchorX
+                    existing.startY = anchorY
+                    existing.targetX = anchorX
+                    existing.targetY = anchorY
+                }
+                retained[pkg] = existing
+                occupiedCells.add(existing.gridCol to existing.gridRow)
             }
         }
 
-        val ordered = LinkedHashMap<String, FloatingIconState>(targetPackages.size)
+        val ordered = LinkedHashMap<String, GridAppBody>(targetPackages.size)
         for (pkg in targetPackages) {
-            val existing = updated[pkg]
-            if (existing != null) {
-                ordered[pkg] = existing
+            val kept = retained[pkg]
+            if (kept != null) {
+                ordered[pkg] = kept
             } else {
-                val (spawnX, spawnY) = findSpacedSpawnPosition(
-                    existing = updated.values,
-                    bounds = bounds
-                )
-                val angle = random.nextDouble(0.0, TWO_PI)
-                val speed = BASE_DRIFT_SPEED_PX_PER_SEC * (0.65f + random.nextFloat() * 0.45f)
-                val state = FloatingIconState(
-                    packageName = pkg,
-                    x = spawnX,
-                    y = spawnY,
-                    vx = (cos(angle) * speed).toFloat(),
-                    vy = (sin(angle) * speed).toFloat()
-                )
-                updated[pkg] = state
-                ordered[pkg] = state
+                val (spawnCol, spawnRow) = pickSpawnCell(validCells, occupiedCells, bounds)
+                val spawnX = bounds.cellTopLeftX(spawnCol)
+                val spawnY = bounds.cellTopLeftY(spawnRow)
+                val existing = bodies[pkg]
+                val body = if (existing != null) {
+                    existing.gridCol = spawnCol
+                    existing.gridRow = spawnRow
+                    existing.currentX = spawnX
+                    existing.currentY = spawnY
+                    existing.startX = spawnX
+                    existing.startY = spawnY
+                    existing.targetX = spawnX
+                    existing.targetY = spawnY
+                    existing.isMoving = false
+                    existing.interruptedMidHop = false
+                    existing.dwellScheduled = false
+                    existing.dwellAnchorMs = nowMs
+                    existing
+                } else {
+                    GridAppBody(
+                        packageName = pkg,
+                        gridCol = spawnCol,
+                        gridRow = spawnRow,
+                        currentX = spawnX,
+                        currentY = spawnY,
+                        startX = spawnX,
+                        startY = spawnY,
+                        targetX = spawnX,
+                        targetY = spawnY,
+                        dwellAnchorMs = nowMs
+                    )
+                }
+                ordered[pkg] = body
+                occupiedCells.add(spawnCol to spawnRow)
             }
         }
 
-        states.clear()
-        states.putAll(ordered)
-        nextWanderTimeMs.keys.retainAll(ordered.keys)
+        bodies.clear()
+        bodies.putAll(ordered)
+        return currentStates()
+    }
+
+    fun setHeld(packageName: String, held: Boolean, nowMs: Long = 0L): List<GridAppState> {
+        val body = bodies[packageName] ?: return currentStates()
+        val effectiveNowMs = if (nowMs > 0L) {
+            lastKnownNowMs = nowMs
+            nowMs
+        } else {
+            lastKnownNowMs
+        }
+
+        if (held) {
+            if (body.isMoving) {
+                body.isMoving = false
+                body.interruptedMidHop = true
+            }
+            body.isHeld = true
+            body.dwellScheduled = false
+            body.dwellAnchorMs = effectiveNowMs
+        } else if (body.isHeld) {
+            body.isHeld = false
+            val bounds = lastBounds
+            if (bounds != null) {
+                val anchorX = bounds.cellTopLeftX(body.gridCol)
+                val anchorY = bounds.cellTopLeftY(body.gridRow)
+                if (body.interruptedMidHop ||
+                    body.currentX != anchorX ||
+                    body.currentY != anchorY
+                ) {
+                    body.currentX = anchorX
+                    body.currentY = anchorY
+                    body.startX = anchorX
+                    body.startY = anchorY
+                    body.targetX = anchorX
+                    body.targetY = anchorY
+                }
+            }
+            body.interruptedMidHop = false
+            body.isMoving = false
+            body.dwellScheduled = false
+            body.dwellAnchorMs = effectiveNowMs
+        }
 
         return currentStates()
     }
 
-    fun computeSpeedMultiplier(aggressiveness: Float, usageMillis: Long): Float {
-        val agg = aggressiveness.coerceIn(0f, 1f)
-        val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
-        val usageFactor = (usageMinutes / 30f).coerceAtMost(2.5f)
-        val multiplier = 0.45f + agg * 1.15f + usageFactor * (0.4f + 0.8f * agg)
-        return multiplier.coerceIn(0.25f, MAX_SPEED_MULTIPLIER)
+    fun computeDwellRangeMs(aggressiveness: Float, usageMillis: Long): LongRange {
+        val intensity = computeIntensity(aggressiveness, usageMillis)
+        val minDwell = (CALM_DWELL_MIN_MS - intensity * (CALM_DWELL_MIN_MS - ACTIVE_DWELL_MIN_MS))
+            .roundToLong()
+            .coerceIn(ACTIVE_DWELL_MIN_MS, CALM_DWELL_MIN_MS)
+        val maxDwell = (CALM_DWELL_MAX_MS - intensity * (CALM_DWELL_MAX_MS - ACTIVE_DWELL_MAX_MS))
+            .roundToLong()
+            .coerceIn(ACTIVE_DWELL_MAX_MS, CALM_DWELL_MAX_MS)
+        return minDwell..max(minDwell, maxDwell)
+    }
+
+    fun computeTransitionDurationMs(aggressiveness: Float, usageMillis: Long): Long {
+        val intensity = computeIntensity(aggressiveness, usageMillis)
+        return (MAX_TRANSITION_DURATION_MS - intensity * (MAX_TRANSITION_DURATION_MS - MIN_TRANSITION_DURATION_MS))
+            .roundToLong()
+            .coerceIn(MIN_TRANSITION_DURATION_MS, MAX_TRANSITION_DURATION_MS)
+    }
+
+    fun computeMaxHopCells(aggressiveness: Float, usageMillis: Long): Int {
+        val intensity = computeIntensity(aggressiveness, usageMillis)
+        return (MIN_HOP_CELLS + intensity * (MAX_HOP_CELLS - MIN_HOP_CELLS))
+            .roundToInt()
+            .coerceIn(MIN_HOP_CELLS, MAX_HOP_CELLS)
     }
 
     fun shouldEvade(aggressiveness: Float, usageMillis: Long): Boolean {
         val agg = aggressiveness.coerceIn(0f, 1f)
         val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
-        val evadeScore = usageMinutes * agg
-        return evadeScore >= EVADE_SCORE_THRESHOLD
+        return usageMinutes * agg >= EVADE_SCORE_THRESHOLD
     }
 
     fun step(
@@ -121,144 +296,97 @@ class FloatingPhysicsEngine(
         aggressiveness: Float,
         usageMillisByPackage: Map<String, Long>,
         nowMs: Long
-    ): List<FloatingIconState> {
-        if (states.isEmpty()) return emptyList()
+    ): List<GridAppState> {
+        lastBounds = bounds
+        if (nowMs > 0L) lastKnownNowMs = nowMs
+        if (bodies.isEmpty()) return emptyList()
 
-        val dt = if (dtSeconds.isFinite()) dtSeconds.coerceIn(0f, MAX_DT_SECONDS) else 0f
+        // Sanitize dtSeconds (kept in API contract; transitions are driven deterministically by nowMs).
+        @Suppress("UNUSED_VARIABLE")
+        val safeDt = if (dtSeconds.isFinite()) dtSeconds.coerceAtLeast(0f) else 0f
         val agg = aggressiveness.coerceIn(0f, 1f)
-        val bodies = states.values.map { MutableBody(it) }
+        val validCells = enumerateValidCells(bounds)
 
-        // 1. Periodic wander impulses and per-app speed regulation
-        for (body in bodies) {
+        // Ensure all anchor cells remain valid in the current bounds.
+        ensureValidAnchors(bounds, validCells, nowMs)
+
+        val bodyList = bodies.values.toList()
+        for (body in bodyList) {
             val usageMs = (usageMillisByPackage[body.packageName] ?: 0L).coerceAtLeast(0L)
-            val speedMultiplier = computeSpeedMultiplier(agg, usageMs)
-            val targetSpeed = (BASE_DRIFT_SPEED_PX_PER_SEC * speedMultiplier)
-                .coerceAtMost(MAX_SPEED_PX_PER_SEC)
+            body.evasionCooldownMs = (body.evadeCooldownUntilMs - nowMs).coerceAtLeast(0L)
 
-            val intervalMs = (WANDER_INTERVAL_BASE_MS / (0.6f + 0.5f * speedMultiplier))
-                .toLong()
-                .coerceIn(500L, 3_000L)
+            if (body.isHeld) {
+                body.isMoving = false
+                body.dwellScheduled = false
+                body.dwellAnchorMs = nowMs
+                continue
+            }
 
-            val scheduledWander = nextWanderTimeMs[body.packageName]
-            if (scheduledWander == null) {
-                nextWanderTimeMs[body.packageName] =
-                    nowMs + (intervalMs / 2L) + random.nextLong(intervalMs.coerceAtLeast(1L))
-            } else if (nowMs >= scheduledWander) {
-                val baseAngle = if (hypot(body.vx, body.vy) > 1e-3f) {
-                    atan2(body.vy.toDouble(), body.vx.toDouble())
+            if (body.isMoving) {
+                val targetX = bounds.cellTopLeftX(body.gridCol)
+                val targetY = bounds.cellTopLeftY(body.gridRow)
+                body.targetX = targetX
+                body.targetY = targetY
+
+                val duration = body.transitionDurationMs.coerceAtLeast(1L)
+                val elapsed = (nowMs - body.transitionStartMs).coerceAtLeast(0L)
+                val t = (elapsed.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+
+                if (t >= 1f) {
+                    body.currentX = targetX
+                    body.currentY = targetY
+                    body.startX = targetX
+                    body.startY = targetY
+                    body.isMoving = false
+                    scheduleNextDwell(body, agg, usageMs, nowMs)
                 } else {
-                    random.nextDouble(0.0, TWO_PI)
+                    val eased = smoothStep(t)
+                    body.currentX = body.startX + (targetX - body.startX) * eased
+                    body.currentY = body.startY + (targetY - body.startY) * eased
                 }
-                val usageBoost = (usageMs / 3_600_000f).coerceAtMost(1f)
-                val maxTurn = (0.45 + 0.85 * agg + 0.45 * usageBoost) * (PI / 2.0)
-                val deltaAngle = (random.nextDouble() * 2.0 - 1.0) * maxTurn
-                val newAngle = baseAngle + deltaAngle
-                val currentSpeed = hypot(body.vx, body.vy).coerceAtLeast(targetSpeed * 0.7f)
-                body.vx = (cos(newAngle) * currentSpeed).toFloat()
-                body.vy = (sin(newAngle) * currentSpeed).toFloat()
-                nextWanderTimeMs[body.packageName] = nowMs + intervalMs
-            }
+            } else {
+                // Keep stationary position locked to its grid anchor cell.
+                body.currentX = bounds.cellTopLeftX(body.gridCol)
+                body.currentY = bounds.cellTopLeftY(body.gridRow)
 
-            val currentSpeed = hypot(body.vx, body.vy)
-            if (currentSpeed < 1e-3f) {
-                val angle = random.nextDouble(0.0, TWO_PI)
-                body.vx = (cos(angle) * targetSpeed).toFloat()
-                body.vy = (sin(angle) * targetSpeed).toFloat()
-            } else if (dt > 0f) {
-                val blend = (dt * 3.5f).coerceIn(0f, 1f)
-                val regulatedSpeed = (currentSpeed + (targetSpeed - currentSpeed) * blend)
-                    .coerceAtMost(MAX_SPEED_PX_PER_SEC)
-                val scale = regulatedSpeed / currentSpeed
-                body.vx *= scale
-                body.vy *= scale
-            }
-        }
+                if (!body.dwellScheduled) {
+                    val dwellRange = computeDwellRangeMs(agg, usageMs)
+                    val dwellMs = randomInRange(dwellRange)
+                    val anchor = resolveInitialDwellAnchor(body.dwellAnchorMs, nowMs)
+                    body.nextMoveAtMs = anchor + dwellMs
+                    body.dwellScheduled = true
+                }
 
-        // 2. Pairwise icon-to-icon elastic repulsion
-        val minSeparation = bounds.iconSizePx * REPULSION_DISTANCE_MULTIPLIER
-        if (minSeparation > 0f && bodies.size > 1) {
-            for (i in 0 until bodies.size - 1) {
-                val a = bodies[i]
-                for (j in i + 1 until bodies.size) {
-                    val b = bodies[j]
-                    val dx = b.x - a.x
-                    val dy = b.y - a.y
-                    val dist = hypot(dx, dy)
-                    if (dist < minSeparation) {
-                        val nx: Float
-                        val ny: Float
-                        if (dist > 1e-4f) {
-                            nx = dx / dist
-                            ny = dy / dist
-                        } else {
-                            val angle = random.nextDouble(0.0, TWO_PI)
-                            nx = cos(angle).toFloat()
-                            ny = sin(angle).toFloat()
-                        }
+                if (nowMs >= body.nextMoveAtMs) {
+                    val maxHop = computeMaxHopCells(agg, usageMs)
+                    val durationMs = computeTransitionDurationMs(agg, usageMs)
+                    val destination = pickHopDestination(
+                        mover = body,
+                        allBodies = bodyList,
+                        validCells = validCells,
+                        bounds = bounds,
+                        maxHopCells = maxHop,
+                        nowMs = nowMs,
+                        durationMs = durationMs
+                    )
 
-                        val overlap = minSeparation - dist
-                        // Positional nudge so overlapping icons separate cleanly without teleporting
-                        val push = (overlap * 0.35f).coerceAtMost(bounds.iconSizePx * 0.25f)
-                        a.x -= nx * push
-                        a.y -= ny * push
-                        b.x += nx * push
-                        b.y += ny * push
-
-                        // Elastic velocity exchange along collision normal if approaching
-                        val relVn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
-                        if (relVn < 0f) {
-                            val impulse = -0.95f * relVn
-                            a.vx -= nx * impulse
-                            a.vy -= ny * impulse
-                            b.vx += nx * impulse
-                            b.vy += ny * impulse
-                        }
-
-                        // Soft continuous repulsive acceleration
-                        if (dt > 0f) {
-                            val accel = (overlap / minSeparation) * (280f + 180f * agg) * dt
-                            a.vx -= nx * accel
-                            a.vy -= ny * accel
-                            b.vx += nx * accel
-                            b.vy += ny * accel
-                        }
+                    if (destination != null) {
+                        val (destCol, destRow) = destination
+                        body.startX = body.currentX
+                        body.startY = body.currentY
+                        body.gridCol = destCol
+                        body.gridRow = destRow
+                        body.targetX = bounds.cellTopLeftX(destCol)
+                        body.targetY = bounds.cellTopLeftY(destRow)
+                        body.transitionStartMs = nowMs
+                        body.transitionDurationMs = durationMs.coerceAtLeast(1L)
+                        body.isMoving = true
+                    } else {
+                        // Temporarily boxed in: retry after a brief dwell without colliding.
+                        body.nextMoveAtMs = nowMs + BOXED_RETRY_DWELL_MS
                     }
                 }
             }
-        }
-
-        // 3. Velocity cap, integration, and strict arena boundary bounce
-        for (body in bodies) {
-            val speed = hypot(body.vx, body.vy)
-            if (speed > MAX_SPEED_PX_PER_SEC) {
-                val scale = MAX_SPEED_PX_PER_SEC / speed
-                body.vx *= scale
-                body.vy *= scale
-            }
-
-            body.x += body.vx * dt
-            body.y += body.vy * dt
-
-            if (body.x < bounds.minX) {
-                body.x = bounds.minX
-                body.vx = abs(body.vx)
-            } else if (body.x > bounds.maxX) {
-                body.x = bounds.maxX
-                body.vx = -abs(body.vx)
-            }
-
-            if (body.y < bounds.minY) {
-                body.y = bounds.minY
-                body.vy = abs(body.vy)
-            } else if (body.y > bounds.maxY) {
-                body.y = bounds.maxY
-                body.vy = -abs(body.vy)
-            }
-
-            body.x = body.x.coerceIn(bounds.minX, bounds.maxX)
-            body.y = body.y.coerceIn(bounds.minY, bounds.maxY)
-
-            states[body.packageName] = body.toState()
         }
 
         return currentStates()
@@ -273,204 +401,491 @@ class FloatingPhysicsEngine(
         usageMillis: Long,
         nowMs: Long
     ): Boolean {
-        val current = states[packageName] ?: return false
-        val agg = aggressiveness.coerceIn(0f, 1f)
+        lastBounds = bounds
+        if (nowMs > 0L) lastKnownNowMs = nowMs
 
-        if (!shouldEvade(agg, usageMillis)) {
-            states[packageName] = current.copy(shakeTrigger = nowMs)
+        val body = bodies[packageName] ?: return false
+        body.evasionCooldownMs = (body.evadeCooldownUntilMs - nowMs).coerceAtLeast(0L)
+
+        if (body.isHeld) {
+            body.shakeTrigger = nowMs
             return false
         }
 
-        val effectiveEvadeCount = if (current.evadeCount > 0) {
-            val elapsed = (nowMs - current.lastEvadeTimeMs).coerceAtLeast(0L)
-            if (elapsed >= EVADE_WINDOW_MS) 0 else current.evadeCount
+        val agg = aggressiveness.coerceIn(0f, 1f)
+        if (!shouldEvade(agg, usageMillis)) {
+            body.shakeTrigger = nowMs
+            return false
+        }
+
+        if (nowMs < body.evadeCooldownUntilMs) {
+            body.shakeTrigger = nowMs
+            return false
+        }
+
+        val effectiveEvadeCount = if (body.evadeCount > 0) {
+            val elapsed = (nowMs - body.lastEvadeTimeMs).coerceAtLeast(0L)
+            if (elapsed >= EVADE_WINDOW_MS) 0 else body.evadeCount
         } else {
             0
         }
 
         if (effectiveEvadeCount >= MAX_CONSECUTIVE_EVADES) {
-            states[packageName] = current.copy(shakeTrigger = nowMs)
+            body.shakeTrigger = nowMs
             return false
         }
 
-        val halfIcon = bounds.iconSizePx * 0.5f
-        val centerX = current.x + halfIcon
-        val centerY = current.y + halfIcon
-        val arenaCenterX = (bounds.minX + bounds.maxX) * 0.5f + halfIcon
-        val arenaCenterY = (bounds.minY + bounds.maxY) * 0.5f + halfIcon
-
-        val rawDx = centerX - pointerX
-        val rawDy = centerY - pointerY
-        val rawDist = hypot(rawDx, rawDy)
-
-        val dirX: Float
-        val dirY: Float
-        if (rawDist > 1e-3f) {
-            dirX = rawDx / rawDist
-            dirY = rawDy / rawDist
-        } else {
-            val toCenterX = arenaCenterX - centerX
-            val toCenterY = arenaCenterY - centerY
-            val toCenterDist = hypot(toCenterX, toCenterY)
-            val angle = if (toCenterDist > 1e-3f) {
-                atan2(toCenterY.toDouble(), toCenterX.toDouble()) +
-                    (random.nextDouble() * 0.8 - 0.4)
-            } else {
-                random.nextDouble(0.0, TWO_PI)
-            }
-            dirX = cos(angle).toFloat()
-            dirY = sin(angle).toFloat()
-        }
-
-        val jumpDistance = bounds.iconSizePx * (1.8f + agg * 1.4f)
-        var targetX = (current.x + dirX * jumpDistance).coerceIn(bounds.minX, bounds.maxX)
-        var targetY = (current.y + dirY * jumpDistance).coerceIn(bounds.minY, bounds.maxY)
-
-        val newDistFromPointer = hypot(targetX + halfIcon - pointerX, targetY + halfIcon - pointerY)
-        val movedDist = hypot(targetX - current.x, targetY - current.y)
-
-        // If clamping against a wall or corner trapped the icon near the pointer, bounce into
-        // the open opposite quadrant of the playable arena so net escape is guaranteed.
-        val arenaSpan = hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
-        if (arenaSpan > 1e-2f &&
-            (movedDist < jumpDistance * 0.5f || newDistFromPointer <= rawDist + bounds.iconSizePx * 0.4f)
-        ) {
-            val spanX = bounds.maxX - bounds.minX
-            val spanY = bounds.maxY - bounds.minY
-            val oppX = if (pointerX < arenaCenterX) {
-                bounds.maxX - random.nextFloat() * spanX * 0.2f
-            } else {
-                bounds.minX + random.nextFloat() * spanX * 0.2f
-            }
-            val oppY = if (pointerY < arenaCenterY) {
-                bounds.maxY - random.nextFloat() * spanY * 0.2f
-            } else {
-                bounds.minY + random.nextFloat() * spanY * 0.2f
-            }
-
-            val candidates = listOf(
-                Pair(
-                    (current.x - dirX * jumpDistance).coerceIn(bounds.minX, bounds.maxX),
-                    (current.y + dirY * jumpDistance).coerceIn(bounds.minY, bounds.maxY)
-                ),
-                Pair(
-                    (current.x + dirX * jumpDistance).coerceIn(bounds.minX, bounds.maxX),
-                    (current.y - dirY * jumpDistance).coerceIn(bounds.minY, bounds.maxY)
-                ),
-                Pair(
-                    (current.x - dirX * jumpDistance).coerceIn(bounds.minX, bounds.maxX),
-                    (current.y - dirY * jumpDistance).coerceIn(bounds.minY, bounds.maxY)
-                ),
-                Pair(oppX.coerceIn(bounds.minX, bounds.maxX), oppY.coerceIn(bounds.minY, bounds.maxY))
-            )
-
-            var bestX = targetX
-            var bestY = targetY
-            var bestDist = newDistFromPointer
-            for ((cx, cy) in candidates) {
-                val dist = hypot(cx + halfIcon - pointerX, cy + halfIcon - pointerY)
-                if (dist > bestDist) {
-                    bestDist = dist
-                    bestX = cx
-                    bestY = cy
-                }
-            }
-            targetX = bestX
-            targetY = bestY
-        }
-
-        val escapeDx = (targetX + halfIcon) - pointerX
-        val escapeDy = (targetY + halfIcon) - pointerY
-        val escapeDist = hypot(escapeDx, escapeDy)
-        val velDirX = if (escapeDist > 1e-3f) escapeDx / escapeDist else dirX
-        val velDirY = if (escapeDist > 1e-3f) escapeDy / escapeDist else dirY
-        val evadeSpeed = (BASE_DRIFT_SPEED_PX_PER_SEC * computeSpeedMultiplier(agg, usageMillis) * 1.45f)
-            .coerceAtMost(MAX_SPEED_PX_PER_SEC)
-
-        states[packageName] = current.copy(
-            x = targetX,
-            y = targetY,
-            vx = velDirX * evadeSpeed,
-            vy = velDirY * evadeSpeed,
-            lastEvadeTimeMs = nowMs,
-            evadeCount = effectiveEvadeCount + 1
+        val validCells = enumerateValidCells(bounds)
+        val allBodies = bodies.values.toList()
+        val destination = pickEvadeDestination(
+            mover = body,
+            pointerX = pointerX,
+            pointerY = pointerY,
+            allBodies = allBodies,
+            validCells = validCells,
+            bounds = bounds,
+            aggressiveness = agg,
+            usageMillis = usageMillis,
+            nowMs = nowMs
         )
+
+        if (destination == null) {
+            body.shakeTrigger = nowMs
+            return false
+        }
+
+        val (destCol, destRow) = destination
+        body.startX = body.currentX
+        body.startY = body.currentY
+        body.gridCol = destCol
+        body.gridRow = destRow
+        body.targetX = bounds.cellTopLeftX(destCol)
+        body.targetY = bounds.cellTopLeftY(destRow)
+        body.transitionStartMs = nowMs
+        body.transitionDurationMs = EVADE_TRANSITION_DURATION_MS
+        body.isMoving = true
+        body.lastEvadeTimeMs = nowMs
+        body.evadeCooldownUntilMs = nowMs + EVADE_COOLDOWN_MS
+        body.evasionCooldownMs = EVADE_COOLDOWN_MS
+        body.evadeCount = effectiveEvadeCount + 1
         return true
     }
 
-    fun currentStates(): List<FloatingIconState> = states.values.toList()
+    fun currentStates(): List<GridAppState> = bodies.values.map { it.toState() }
 
-    private fun findSpacedSpawnPosition(
-        existing: Collection<FloatingIconState>,
+    private fun computeIntensity(aggressiveness: Float, usageMillis: Long): Float {
+        val agg = aggressiveness.coerceIn(0f, 1f)
+        val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
+        val usageNorm = usageMinutes / (usageMinutes + USAGE_HALF_SATURATION_MINUTES)
+        return (AGGRESSIVENESS_WEIGHT * agg + USAGE_WEIGHT * usageNorm).coerceIn(0f, 1f)
+    }
+
+    private fun resolveInitialDwellAnchor(dwellAnchorMs: Long, nowMs: Long): Long {
+        if (dwellAnchorMs > 0L) return dwellAnchorMs
+        // If spawned with default nowMs = 0L and stepped against a large monotonic wall/uptime clock,
+        // anchor dwell from the first observed clock timestamp so icons dwell before hopping.
+        return if (nowMs > CLOCK_EPOCH_JUMP_THRESHOLD_MS) nowMs else 0L
+    }
+
+    private fun scheduleNextDwell(
+        body: GridAppBody,
+        aggressiveness: Float,
+        usageMillis: Long,
+        nowMs: Long
+    ) {
+        val range = computeDwellRangeMs(aggressiveness, usageMillis)
+        body.nextMoveAtMs = nowMs + randomInRange(range)
+        body.dwellScheduled = true
+    }
+
+    private fun randomInRange(range: LongRange): Long {
+        val span = (range.last - range.first).coerceAtLeast(0L)
+        if (span == 0L) return range.first
+        return range.first + random.nextLong(span + 1L)
+    }
+
+    private fun ensureValidAnchors(
+        bounds: ArenaBounds,
+        validCells: List<Pair<Int, Int>>,
+        nowMs: Long
+    ) {
+        val occupied = ArrayList<Pair<Int, Int>>(bodies.size)
+        for (body in bodies.values) {
+            val anchorValid = bounds.isCellValid(body.gridCol, body.gridRow) &&
+                isCellNonOverlapping(body.gridCol, body.gridRow, occupied, bounds)
+            if (anchorValid) {
+                occupied.add(body.gridCol to body.gridRow)
+            } else {
+                val (col, row) = pickSpawnCell(validCells, occupied, bounds)
+                val x = bounds.cellTopLeftX(col)
+                val y = bounds.cellTopLeftY(row)
+                body.gridCol = col
+                body.gridRow = row
+                body.currentX = x
+                body.currentY = y
+                body.startX = x
+                body.startY = y
+                body.targetX = x
+                body.targetY = y
+                body.isMoving = false
+                body.interruptedMidHop = false
+                body.dwellScheduled = false
+                body.dwellAnchorMs = nowMs
+                occupied.add(col to row)
+            }
+        }
+    }
+
+    private fun enumerateValidCells(bounds: ArenaBounds): List<Pair<Int, Int>> {
+        val cols = bounds.validColumnRange()
+        val rows = bounds.validRowRange()
+        if (cols.isEmpty() || rows.isEmpty()) return emptyList()
+        val cells = ArrayList<Pair<Int, Int>>(cols.count() * rows.count())
+        for (row in rows) {
+            for (col in cols) {
+                cells.add(col to row)
+            }
+        }
+        return cells
+    }
+
+    private fun pickSpawnCell(
+        validCells: List<Pair<Int, Int>>,
+        occupiedCells: List<Pair<Int, Int>>,
         bounds: ArenaBounds
-    ): Pair<Float, Float> {
-        val spanX = bounds.maxX - bounds.minX
-        val spanY = bounds.maxY - bounds.minY
-        if (spanX <= 0f && spanY <= 0f) {
-            return bounds.minX to bounds.minY
+    ): Pair<Int, Int> {
+        if (validCells.isEmpty()) return bounds.fallbackCell()
+        if (occupiedCells.isEmpty()) {
+            return validCells[random.nextInt(validCells.size)]
         }
 
-        val desiredClearance = bounds.iconSizePx * 1.6f
-        var bestX = bounds.minX + random.nextFloat() * spanX
-        var bestY = bounds.minY + random.nextFloat() * spanY
-        var bestMinDist = minDistanceToExisting(bestX, bestY, existing)
+        val minSep = minCenterSeparationPx(bounds)
+        val preferredSep = max(minSep, bounds.iconSizePx * SPAWN_PREFERRED_SEPARATION_MULTIPLIER)
+        val nonOverlapping = ArrayList<Pair<Int, Int>>()
+        val wellSpaced = ArrayList<Pair<Int, Int>>()
 
-        if (existing.isEmpty() || bestMinDist >= desiredClearance) {
-            return bestX to bestY
-        }
+        var fallbackBestCell = validCells.first()
+        var fallbackBestDist = -1f
 
-        repeat(SPAWN_CANDIDATE_ATTEMPTS) {
-            val cx = bounds.minX + random.nextFloat() * spanX
-            val cy = bounds.minY + random.nextFloat() * spanY
-            val dist = minDistanceToExisting(cx, cy, existing)
-            if (dist > bestMinDist) {
-                bestMinDist = dist
-                bestX = cx
-                bestY = cy
-                if (bestMinDist >= desiredClearance) {
-                    return bestX to bestY
+        for (cell in validCells) {
+            val (col, row) = cell
+            val dist = minCenterDistanceToCells(col, row, occupiedCells, bounds)
+            if (dist > fallbackBestDist) {
+                fallbackBestDist = dist
+                fallbackBestCell = cell
+            }
+            if (isCellNonOverlapping(col, row, occupiedCells, bounds)) {
+                nonOverlapping.add(cell)
+                if (dist >= preferredSep) {
+                    wellSpaced.add(cell)
                 }
             }
         }
 
-        return bestX to bestY
+        if (wellSpaced.isNotEmpty()) {
+            return wellSpaced[random.nextInt(wellSpaced.size)]
+        }
+        if (nonOverlapping.isNotEmpty()) {
+            return nonOverlapping[random.nextInt(nonOverlapping.size)]
+        }
+        return fallbackBestCell
     }
 
-    private fun minDistanceToExisting(
-        x: Float,
-        y: Float,
-        existing: Collection<FloatingIconState>
+    private fun pickHopDestination(
+        mover: GridAppBody,
+        allBodies: List<GridAppBody>,
+        validCells: List<Pair<Int, Int>>,
+        bounds: ArenaBounds,
+        maxHopCells: Int,
+        nowMs: Long,
+        durationMs: Long
+    ): Pair<Int, Int>? {
+        if (validCells.isEmpty()) return null
+
+        val others = allBodies.filter { it.packageName != mover.packageName }
+        val otherReservedCells = others.map { it.gridCol to it.gridRow }
+        val maxRadius = maxHopCells.toFloat() + HOP_RADIUS_EPS
+
+        val pathClearCandidates = ArrayList<Pair<Int, Int>>()
+        for ((col, row) in validCells) {
+            if (col == mover.gridCol && row == mover.gridRow) continue
+            val cellDist = hypot((col - mover.gridCol).toFloat(), (row - mover.gridRow).toFloat())
+            if (cellDist > maxRadius) continue
+            if (!isCellNonOverlapping(col, row, otherReservedCells, bounds)) continue
+
+            val targetX = bounds.cellTopLeftX(col)
+            val targetY = bounds.cellTopLeftY(row)
+            if (isTrajectoryClear(
+                    startX = mover.currentX,
+                    startY = mover.currentY,
+                    targetX = targetX,
+                    targetY = targetY,
+                    startMs = nowMs,
+                    durationMs = durationMs,
+                    others = others,
+                    bounds = bounds
+                )
+            ) {
+                pathClearCandidates.add(col to row)
+            }
+        }
+
+        if (pathClearCandidates.isEmpty()) return null
+        return pathClearCandidates[random.nextInt(pathClearCandidates.size)]
+    }
+
+    private fun pickEvadeDestination(
+        mover: GridAppBody,
+        pointerX: Float,
+        pointerY: Float,
+        allBodies: List<GridAppBody>,
+        validCells: List<Pair<Int, Int>>,
+        bounds: ArenaBounds,
+        aggressiveness: Float,
+        usageMillis: Long,
+        nowMs: Long
+    ): Pair<Int, Int>? {
+        if (validCells.isEmpty()) return null
+
+        val others = allBodies.filter { it.packageName != mover.packageName }
+        val otherReservedCells = others.map { it.gridCol to it.gridRow }
+        val halfIcon = bounds.iconSizePx * 0.5f
+        val curCenterX = mover.currentX + halfIcon
+        val curCenterY = mover.currentY + halfIcon
+        val curPointerDist = hypot(curCenterX - pointerX, curCenterY - pointerY)
+        val normalHopCells = computeMaxHopCells(aggressiveness, usageMillis).toFloat()
+
+        data class ScoredCell(
+            val col: Int,
+            val row: Int,
+            val pointerDist: Float,
+            val hopCells: Float,
+            val pathClear: Boolean
+        )
+
+        val candidates = ArrayList<ScoredCell>()
+        for ((col, row) in validCells) {
+            if (col == mover.gridCol && row == mover.gridRow) continue
+            if (!isCellNonOverlapping(col, row, otherReservedCells, bounds)) continue
+
+            val cx = bounds.cellCenterX(col)
+            val cy = bounds.cellCenterY(row)
+            val pointerDist = hypot(cx - pointerX, cy - pointerY)
+            val hopCells = hypot((col - mover.gridCol).toFloat(), (row - mover.gridRow).toFloat())
+            val clear = isTrajectoryClear(
+                startX = mover.currentX,
+                startY = mover.currentY,
+                targetX = cx - halfIcon,
+                targetY = cy - halfIcon,
+                startMs = nowMs,
+                durationMs = EVADE_TRANSITION_DURATION_MS,
+                others = others,
+                bounds = bounds
+            )
+            candidates.add(ScoredCell(col, row, pointerDist, hopCells, clear))
+        }
+
+        if (candidates.isEmpty()) return null
+
+        // Prefer path-clear candidates that move farther from the pointer and farther than a normal hop.
+        val clearCandidates = candidates.filter { it.pathClear }
+        val pool = if (clearCandidates.any { it.pointerDist > curPointerDist + bounds.iconSizePx * 0.5f }) {
+            clearCandidates
+        } else {
+            candidates
+        }
+
+        val maxPointerDist = pool.maxOf { it.pointerDist }
+        val fartherThreshold = curPointerDist + (maxPointerDist - curPointerDist) * 0.65f
+        val farFromPointer = pool.filter { it.pointerDist >= fartherThreshold }
+        val farAndLongHop = farFromPointer.filter { it.hopCells >= normalHopCells }
+
+        val finalPool = when {
+            farAndLongHop.isNotEmpty() -> farAndLongHop
+            farFromPointer.isNotEmpty() -> farFromPointer
+            else -> pool
+        }
+
+        val chosen = finalPool[random.nextInt(finalPool.size)]
+        return chosen.col to chosen.row
+    }
+
+    private fun isTrajectoryClear(
+        startX: Float,
+        startY: Float,
+        targetX: Float,
+        targetY: Float,
+        startMs: Long,
+        durationMs: Long,
+        others: List<GridAppBody>,
+        bounds: ArenaBounds
+    ): Boolean {
+        val minSep = minCenterSeparationPx(bounds)
+        val halfIcon = bounds.iconSizePx * 0.5f
+        val ax0 = startX + halfIcon
+        val ay0 = startY + halfIcon
+        val ax1 = targetX + halfIcon
+        val ay1 = targetY + halfIcon
+        val aEndMs = startMs + durationMs.coerceAtLeast(1L)
+
+        for (other in others) {
+            if (!other.isMoving) {
+                val bx = other.currentX + halfIcon
+                val by = other.currentY + halfIcon
+                if (distancePointToSegment(bx, by, ax0, ay0, ax1, ay1) < minSep) {
+                    return false
+                }
+                if (other.isHeld && other.interruptedMidHop) {
+                    val anchorBx = bounds.cellCenterX(other.gridCol)
+                    val anchorBy = bounds.cellCenterY(other.gridRow)
+                    if (distancePointToSegment(anchorBx, anchorBy, ax0, ay0, ax1, ay1) < minSep) {
+                        return false
+                    }
+                }
+            } else {
+                val bStartMs = other.transitionStartMs
+                val bDur = other.transitionDurationMs.coerceAtLeast(1L)
+                val bEndMs = bStartMs + bDur
+                val checkEndMs = max(aEndMs, bEndMs)
+                val spanMs = (checkEndMs - startMs).coerceAtLeast(1L)
+
+                val bx0 = other.startX + halfIcon
+                val by0 = other.startY + halfIcon
+                val bx1 = other.targetX + halfIcon
+                val by1 = other.targetY + halfIcon
+
+                var prevRelX = 0f
+                var prevRelY = 0f
+                for (i in 0..TRAJECTORY_SAMPLE_STEPS) {
+                    val sampleMs = startMs + (spanMs * i) / TRAJECTORY_SAMPLE_STEPS
+                    val tA = ((sampleMs - startMs).toFloat() / durationMs.coerceAtLeast(1L).toFloat())
+                        .coerceIn(0f, 1f)
+                    val eA = smoothStep(tA)
+                    val pxA = ax0 + (ax1 - ax0) * eA
+                    val pyA = ay0 + (ay1 - ay0) * eA
+
+                    val tB = ((sampleMs - bStartMs).toFloat() / bDur.toFloat()).coerceIn(0f, 1f)
+                    val eB = smoothStep(tB)
+                    val pxB = bx0 + (bx1 - bx0) * eB
+                    val pyB = by0 + (by1 - by0) * eB
+
+                    val relX = pxA - pxB
+                    val relY = pyA - pyB
+                    if (hypot(relX, relY) < minSep) {
+                        return false
+                    }
+                    if (i > 0 && distancePointToSegment(0f, 0f, prevRelX, prevRelY, relX, relY) < minSep) {
+                        return false
+                    }
+                    prevRelX = relX
+                    prevRelY = relY
+                }
+            }
+        }
+        return true
+    }
+
+    private fun distancePointToSegment(
+        px: Float,
+        py: Float,
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float
     ): Float {
-        if (existing.isEmpty()) return Float.MAX_VALUE
+        val abx = bx - ax
+        val aby = by - ay
+        val abLenSq = abx * abx + aby * aby
+        if (abLenSq <= 1e-6f) {
+            return hypot(px - ax, py - ay)
+        }
+        val t = (((px - ax) * abx + (py - ay) * aby) / abLenSq).coerceIn(0f, 1f)
+        val closestX = ax + abx * t
+        val closestY = ay + aby * t
+        return hypot(px - closestX, py - closestY)
+    }
+
+    private fun isCellNonOverlapping(
+        col: Int,
+        row: Int,
+        occupiedCells: List<Pair<Int, Int>>,
+        bounds: ArenaBounds
+    ): Boolean {
+        val spacing = bounds.safeGridSpacingPx()
+        val minSep = minCenterSeparationPx(bounds)
+        for ((oc, or) in occupiedCells) {
+            if (oc == col && or == row) return false
+            val dist = hypot((col - oc) * spacing, (row - or) * spacing)
+            if (dist < minSep) return false
+        }
+        return true
+    }
+
+    private fun minCenterDistanceToCells(
+        col: Int,
+        row: Int,
+        occupiedCells: List<Pair<Int, Int>>,
+        bounds: ArenaBounds
+    ): Float {
+        if (occupiedCells.isEmpty()) return Float.MAX_VALUE
+        val spacing = bounds.safeGridSpacingPx()
         var minDist = Float.MAX_VALUE
-        for (other in existing) {
-            val d = hypot(x - other.x, y - other.y)
-            if (d < minDist) minDist = d
+        for ((oc, or) in occupiedCells) {
+            val dist = hypot((col - oc) * spacing, (row - or) * spacing)
+            if (dist < minDist) minDist = dist
         }
         return minDist
     }
 
-    private fun sanitize(value: Float, fallback: Float): Float =
-        if (value.isFinite()) value else fallback
+    private fun isTopLeftInsideBounds(x: Float, y: Float, bounds: ArenaBounds): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        return x >= bounds.paddingPx &&
+            x + bounds.iconSizePx <= bounds.widthPx - bounds.paddingPx &&
+            y >= bounds.topExclusionPx + bounds.paddingPx &&
+            y + bounds.iconSizePx <= bounds.heightPx - bounds.bottomExclusionPx - bounds.paddingPx
+    }
 
-    private class MutableBody(state: FloatingIconState) {
-        val packageName: String = state.packageName
-        var x: Float = state.x
-        var y: Float = state.y
-        var vx: Float = state.vx
-        var vy: Float = state.vy
-        val lastEvadeTimeMs: Long = state.lastEvadeTimeMs
-        val evadeCount: Int = state.evadeCount
-        val shakeTrigger: Long = state.shakeTrigger
+    private fun minCenterSeparationPx(bounds: ArenaBounds): Float =
+        bounds.iconSizePx.coerceAtLeast(0f) * MIN_SEPARATION_MULTIPLIER
 
-        fun toState(): FloatingIconState = FloatingIconState(
+    private fun smoothStep(t: Float): Float {
+        val clamped = t.coerceIn(0f, 1f)
+        return clamped * clamped * (3f - 2f * clamped)
+    }
+
+    private class GridAppBody(
+        val packageName: String,
+        var gridCol: Int,
+        var gridRow: Int,
+        var currentX: Float,
+        var currentY: Float,
+        var startX: Float,
+        var startY: Float,
+        var targetX: Float,
+        var targetY: Float,
+        var isMoving: Boolean = false,
+        var isHeld: Boolean = false,
+        var interruptedMidHop: Boolean = false,
+        var transitionStartMs: Long = 0L,
+        var transitionDurationMs: Long = MAX_TRANSITION_DURATION_MS,
+        var nextMoveAtMs: Long = 0L,
+        var dwellScheduled: Boolean = false,
+        var dwellAnchorMs: Long = 0L,
+        var lastEvadeTimeMs: Long = 0L,
+        var evadeCooldownUntilMs: Long = 0L,
+        var evasionCooldownMs: Long = 0L,
+        var evadeCount: Int = 0,
+        var shakeTrigger: Long = 0L
+    ) {
+        fun toState(): GridAppState = GridAppState(
             packageName = packageName,
-            x = x,
-            y = y,
-            vx = vx,
-            vy = vy,
-            lastEvadeTimeMs = lastEvadeTimeMs,
-            evadeCount = evadeCount,
+            gridCol = gridCol,
+            gridRow = gridRow,
+            currentX = currentX,
+            currentY = currentY,
+            isMoving = isMoving,
+            isHeld = isHeld,
+            evasionCooldownMs = evasionCooldownMs,
             shakeTrigger = shakeTrigger
         )
     }
@@ -479,17 +894,31 @@ class FloatingPhysicsEngine(
         const val MAX_FLOATING_APPS = 6
         const val MAX_CONSECUTIVE_EVADES = 3
         const val EVADE_WINDOW_MS = 12_000L
-        const val EVADE_COOLDOWN_MS = 250L
+        const val EVADE_COOLDOWN_MS = 600L
+        const val EVADE_TRANSITION_DURATION_MS = 160L
         const val EVADE_SCORE_THRESHOLD = 10f
-        const val MAX_SPEED_MULTIPLIER = 4.2f
+        const val MIN_SEPARATION_MULTIPLIER = 1.15f
 
         private const val MILLIS_PER_MINUTE = 60_000f
-        private const val MAX_DT_SECONDS = 0.05f
-        private const val BASE_DRIFT_SPEED_PX_PER_SEC = 58f
-        private const val MAX_SPEED_PX_PER_SEC = 420f
-        private const val REPULSION_DISTANCE_MULTIPLIER = 1.25f
-        private const val WANDER_INTERVAL_BASE_MS = 2_400L
-        private const val SPAWN_CANDIDATE_ATTEMPTS = 24
-        private const val TWO_PI = PI * 2.0
+        private const val USAGE_HALF_SATURATION_MINUTES = 30f
+        private const val AGGRESSIVENESS_WEIGHT = 0.55f
+        private const val USAGE_WEIGHT = 0.45f
+
+        private const val CALM_DWELL_MIN_MS = 7_000L
+        private const val CALM_DWELL_MAX_MS = 13_000L
+        private const val ACTIVE_DWELL_MIN_MS = 1_600L
+        private const val ACTIVE_DWELL_MAX_MS = 3_400L
+
+        private const val MAX_TRANSITION_DURATION_MS = 950L
+        private const val MIN_TRANSITION_DURATION_MS = 260L
+
+        private const val MIN_HOP_CELLS = 1
+        private const val MAX_HOP_CELLS = 8
+        private const val HOP_RADIUS_EPS = 1e-3f
+
+        private const val SPAWN_PREFERRED_SEPARATION_MULTIPLIER = 1.55f
+        private const val BOXED_RETRY_DWELL_MS = 500L
+        private const val CLOCK_EPOCH_JUMP_THRESHOLD_MS = 60_000L
+        private const val TRAJECTORY_SAMPLE_STEPS = 16
     }
 }

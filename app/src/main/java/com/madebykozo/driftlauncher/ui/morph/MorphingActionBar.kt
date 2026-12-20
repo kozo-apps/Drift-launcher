@@ -3,7 +3,10 @@ package com.madebykozo.driftlauncher.ui.morph
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -35,9 +38,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -46,6 +51,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
@@ -60,16 +66,17 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import com.madebykozo.driftlauncher.model.MorphBarMode
+import kotlin.math.roundToInt
 
 private val MorphBarSurfaceColor = Color(0xFFFFFFFF)
 private val MorphBarInkColor = Color(0xFF1C1B1F)
 private val MorphBarPlaceholderColor = Color(0x991C1B1F)
 private val MorphBarLightBorderColor = Color(0x1F1C1B1F)
 
-private val MorphBarHeight = 56.dp
-private val MorphBarCornerRadius = 28.dp
-private val MorphBarCircleWidth = 56.dp
-private val MorphBarAddWidgetPillWidth = 164.dp
+private val MorphBarActionHeight = 70.dp
+private val MorphBarSearchInputHeight = 64.dp
+private val MorphBarCircleWidth = 70.dp
+private val MorphBarAddWidgetPillWidth = 196.dp
 private val MorphBarHorizontalMargin = 16.dp
 private val MorphBarBottomMargin = 16.dp
 
@@ -77,7 +84,8 @@ private val MorphBarBottomMargin = 16.dp
 @Composable
 fun MorphingActionBar(
     mode: MorphBarMode,
-    pagerOffsetFraction: Float,
+    widgetPageFraction: Float,
+    searchCenterXPx: Float?,
     hasWidgets: Boolean,
     isSearchOpen: Boolean,
     searchQuery: String,
@@ -85,11 +93,12 @@ fun MorphingActionBar(
     onSearchIconClick: () -> Unit,
     onAddWidgetClick: () -> Unit,
     onClearOrCloseSearch: () -> Unit,
+    onPressStateChanged: (Boolean) -> Unit,
     isLightTheme: Boolean,
     modifier: Modifier = Modifier
 ) {
     val isSearchActive = isSearchOpen || mode == MorphBarMode.SEARCH_INPUT
-    val clampedPagerFraction = pagerOffsetFraction.coerceIn(0f, 1f)
+    val clampedWidgetFraction = widgetPageFraction.coerceIn(0f, 1f)
 
     val spatialFloatSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
     val effectsDpSpec = MaterialTheme.motionScheme.defaultEffectsSpec<Dp>()
@@ -116,6 +125,20 @@ fun MorphingActionBar(
         if (isLightTheme) BorderStroke(1.dp, MorphBarLightBorderColor) else null
     }
 
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val latestOnPressStateChanged by rememberUpdatedState(onPressStateChanged)
+
+    LaunchedEffect(isPressed, isSearchActive) {
+        latestOnPressStateChanged(isPressed && !isSearchActive)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnPressStateChanged(false)
+        }
+    }
+
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -135,12 +158,17 @@ fun MorphingActionBar(
             .padding(bottom = MorphBarBottomMargin),
         contentAlignment = Alignment.BottomStart
     ) {
+        val density = LocalDensity.current
+        val containerWidthPx = with(density) { maxWidth.toPx() }
+        val horizontalMarginPx = with(density) { MorphBarHorizontalMargin.toPx() }
+        val circleWidthPx = with(density) { MorphBarCircleWidth.toPx() }
+
         val expandedSearchWidth = (maxWidth - MorphBarHorizontalMargin * 2)
             .coerceAtLeast(MorphBarCircleWidth)
         val maxOvershootWidth = (maxWidth - 20.dp).coerceAtLeast(expandedSearchWidth)
 
-        // Direct continuous lerp from pagerOffsetFraction combined with springed hasWidgets factor
-        val effectiveAddLabelExpansion = (clampedPagerFraction * widgetPillFactor).coerceIn(0f, 1f)
+        // Direct continuous lerp from widgetPageFraction combined with springed hasWidgets factor
+        val effectiveAddLabelExpansion = (clampedWidgetFraction * widgetPillFactor).coerceIn(0f, 1f)
         val pagerMorphedWidth = lerp(
             start = MorphBarCircleWidth,
             stop = MorphBarAddWidgetPillWidth,
@@ -152,33 +180,53 @@ fun MorphingActionBar(
             fraction = searchProgress
         ).coerceIn(MorphBarCircleWidth, maxOvershootWidth)
 
-        // Horizontal bias: -1f (bottom-left on Main) -> 0f (centered on Widget page or Search Input)
-        val pagerBias = lerpFloat(start = -1f, stop = 0f, fraction = clampedPagerFraction)
-        val currentBias = lerpFloat(start = pagerBias, stop = 0f, fraction = searchProgress)
-            .coerceIn(-1f, 0f)
+        val clampedSearchProgress = searchProgress.coerceIn(0f, 1f)
+        val currentHeight = lerp(
+            start = MorphBarActionHeight,
+            stop = MorphBarSearchInputHeight,
+            fraction = clampedSearchProgress
+        )
+        val currentCornerRadius = currentHeight / 2f
 
-        val leftAlignedX = MorphBarHorizontalMargin
-        val centeredX = ((maxWidth - currentWidth) / 2f).coerceAtLeast(10.dp)
-        val xOffset = lerp(
-            start = leftAlignedX,
-            stop = centeredX,
-            fraction = currentBias + 1f
+        // Dynamic horizontal anchor: follows NavBarDriftController on Main, smoothly centers on Widget page or Search input
+        val defaultSearchCenterXPx = horizontalMarginPx + circleWidthPx / 2f
+        val minSearchCenterXPx = defaultSearchCenterXPx.coerceAtMost(containerWidthPx / 2f)
+        val maxSearchCenterXPx = (containerWidthPx - horizontalMarginPx - circleWidthPx / 2f)
+            .coerceAtLeast(minSearchCenterXPx)
+        val clampedSearchCenterXPx = (searchCenterXPx ?: defaultSearchCenterXPx)
+            .coerceIn(minSearchCenterXPx, maxSearchCenterXPx)
+
+        val pagerCenterXPx = lerpFloat(
+            start = clampedSearchCenterXPx,
+            stop = containerWidthPx / 2f,
+            fraction = clampedWidgetFraction
+        )
+        val targetCenterXPx = lerpFloat(
+            start = pagerCenterXPx,
+            stop = containerWidthPx / 2f,
+            fraction = clampedSearchProgress
         )
 
-        val isWidgetActionTarget = clampedPagerFraction >= 0.5f ||
-            (!isSearchActive && clampedPagerFraction > 0.45f &&
+        val currentWidthPx = with(density) { currentWidth.toPx() }
+        val maxLeftPx = (containerWidthPx - currentWidthPx).coerceAtLeast(0f)
+        val edgeInsetPx = with(density) { 10.dp.toPx() }.coerceAtMost(maxLeftPx / 2f)
+        val xOffsetPx = (targetCenterXPx - currentWidthPx / 2f)
+            .coerceIn(edgeInsetPx, (maxLeftPx - edgeInsetPx).coerceAtLeast(edgeInsetPx))
+
+        val isWidgetActionTarget = clampedWidgetFraction >= 0.5f ||
+            (!isSearchActive && clampedWidgetFraction > 0.45f &&
                 (mode == MorphBarMode.ADD_WIDGET_PILL || mode == MorphBarMode.ADD_WIDGET_CIRCLE))
 
         val actionLabel = if (isWidgetActionTarget) "Add Widget" else "Search apps"
 
         val surfaceModifier = Modifier
-            .offset { IntOffset(x = xOffset.roundToPx(), y = 0) }
+            .offset { IntOffset(x = xOffsetPx.roundToInt(), y = 0) }
             .width(currentWidth)
-            .height(MorphBarHeight)
+            .height(currentHeight)
 
         Surface(
             modifier = surfaceModifier,
-            shape = RoundedCornerShape(MorphBarCornerRadius),
+            shape = RoundedCornerShape(currentCornerRadius),
             color = MorphBarSurfaceColor,
             contentColor = MorphBarInkColor,
             border = borderStroke,
@@ -190,9 +238,9 @@ fun MorphingActionBar(
             ) {
                 val actionContentAlpha = (1f - searchProgress * 2.4f).coerceIn(0f, 1f)
                 if (!isSearchActive || actionContentAlpha > 0.01f) {
-                    val searchIconAlpha = ((1f - clampedPagerFraction * 2f).coerceIn(0f, 1f)) *
+                    val searchIconAlpha = ((1f - clampedWidgetFraction * 2f).coerceIn(0f, 1f)) *
                         actionContentAlpha
-                    val addIconAlpha = (((clampedPagerFraction - 0.2f) / 0.8f).coerceIn(0f, 1f)) *
+                    val addIconAlpha = (((clampedWidgetFraction - 0.2f) / 0.8f).coerceIn(0f, 1f)) *
                         actionContentAlpha
                     val addLabelAlpha = (((effectiveAddLabelExpansion - 0.35f) / 0.65f)
                         .coerceIn(0f, 1f)) * actionContentAlpha
@@ -204,7 +252,10 @@ fun MorphingActionBar(
                                 contentDescription = actionLabel
                                 role = Role.Button
                             }
-                            .clickable {
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = LocalIndication.current
+                            ) {
                                 if (isWidgetActionTarget) {
                                     onAddWidgetClick()
                                 } else {
@@ -225,21 +276,22 @@ fun MorphingActionBar(
                                 contentDescription = null,
                                 tint = MorphBarInkColor,
                                 modifier = Modifier
-                                    .size(24.dp)
+                                    .size(30.dp)
                                     .graphicsLayer {
                                         alpha = searchIconAlpha
-                                        val s = lerpFloat(1f, 0.68f, clampedPagerFraction)
+                                        val s = lerpFloat(1f, 0.68f, clampedWidgetFraction)
                                         scaleX = s
                                         scaleY = s
-                                        rotationZ = lerpFloat(0f, -35f, clampedPagerFraction)
+                                        rotationZ = lerpFloat(0f, -35f, clampedWidgetFraction)
                                     }
                             )
                         }
 
                         if (addIconAlpha > 0.01f) {
+                            val addIconSize = lerp(30.dp, 24.dp, effectiveAddLabelExpansion)
                             Row(
                                 modifier = Modifier.padding(
-                                    horizontal = lerp(0.dp, 16.dp, effectiveAddLabelExpansion)
+                                    horizontal = lerp(0.dp, 18.dp, effectiveAddLabelExpansion)
                                 ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
@@ -249,13 +301,13 @@ fun MorphingActionBar(
                                     contentDescription = null,
                                     tint = MorphBarInkColor,
                                     modifier = Modifier
-                                        .size(24.dp)
+                                        .size(addIconSize)
                                         .graphicsLayer {
                                             alpha = addIconAlpha
-                                            val s = lerpFloat(0.68f, 1f, clampedPagerFraction)
+                                            val s = lerpFloat(0.68f, 1f, clampedWidgetFraction)
                                             scaleX = s
                                             scaleY = s
-                                            rotationZ = lerpFloat(-45f, 0f, clampedPagerFraction)
+                                            rotationZ = lerpFloat(-45f, 0f, clampedWidgetFraction)
                                         }
                                 )
 
@@ -264,7 +316,7 @@ fun MorphingActionBar(
                                     Spacer(modifier = Modifier.width(gapWidth))
                                 }
 
-                                val maxLabelWidth = lerp(0.dp, 112.dp, effectiveAddLabelExpansion)
+                                val maxLabelWidth = lerp(0.dp, 120.dp, effectiveAddLabelExpansion)
                                 if (maxLabelWidth > 0.dp) {
                                     Box(
                                         modifier = Modifier
@@ -274,8 +326,8 @@ fun MorphingActionBar(
                                     ) {
                                         Text(
                                             text = "Add Widget",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
                                             color = MorphBarInkColor,
                                             maxLines = 1,
                                             softWrap = false,
@@ -302,7 +354,7 @@ fun MorphingActionBar(
                     Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(start = 16.dp, end = 8.dp)
+                            .padding(start = 20.dp, end = 10.dp)
                             .graphicsLayer { alpha = searchContentAlpha },
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -352,7 +404,7 @@ fun MorphingActionBar(
 
                         IconButton(
                             onClick = onClearOrCloseSearch,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(44.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,

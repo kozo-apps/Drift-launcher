@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: starts at `1`; **strictly increment** by at least 1 for every release.
-- **`versionName`**: starts at `"0.1.0-alpha.1"` (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `2` for `v0.1.0-alpha.2` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-alpha.2"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -27,14 +27,15 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
   - `restricted_packages`
   - `challenge_type`
   - `saved_widgets`
+- **`ThemeMode.DARK` migration rule**: Legacy stored `"AMOLED_DARK"` values (as well as unknown or null values) in `theme_mode` MUST map safely to `ThemeMode.DARK` on read without crashing or resetting user preferences.
 
 ### CI Metadata Schema (`meta.json`) (Pinned)
 CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and cross-checks it against the built APK via `aapt2 dump badging`. Exact pinned schema:
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 1,
-  "versionName": "0.1.0-alpha.1",
+  "versionCode": 2,
+  "versionName": "0.1.0-alpha.2",
   "buildType": "debug"
 }
 ```
@@ -65,9 +66,14 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
 ## Shared Contracts
 
 Core domain models live in `app/src/main/java/com/madebykozo/driftlauncher/model/Models.kt`:
-- Enums: `ThemeMode` (`AMOLED_DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`)
-- Data classes: `AppInfo`, `SavedWidget`, `LauncherSettings`
+- Constants: `GRID_SPACING_DP = 28` (single source of truth for dot grid drawing and physics anchor snapping)
+- Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`)
+- Data classes: `AppInfo`, `SavedWidget`, `LauncherSettings`, `GridAppState`, `NavBarDriftState`
 - Challenge hierarchy: `sealed interface ChallengeQuestion`, `MathQuestion`, `CodingMcqQuestion`
+
+Navigation pager direction (reversed):
+- **`Page 0` = Widget** (`WidgetPage`)
+- **`Page 1` = Home** (`HomeScreen`, default landing page)
 
 ---
 

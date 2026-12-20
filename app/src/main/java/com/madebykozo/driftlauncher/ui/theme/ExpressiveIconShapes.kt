@@ -36,10 +36,15 @@ private val ExpressiveIconPolygons: List<RoundedPolygon> = listOf(
 )
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
+fun expressiveIconPolygon(index: Int): RoundedPolygon {
+    val safeIndex = Math.floorMod(index, ExpressiveIconPolygons.size)
+    return ExpressiveIconPolygons[safeIndex]
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun rememberExpressiveIconShape(index: Int): Shape {
-    val safeIndex = Math.floorMod(index, ExpressiveIconPolygons.size)
-    return ExpressiveIconPolygons[safeIndex].toShape()
+    return expressiveIconPolygon(index).toShape()
 }
 
 @Composable

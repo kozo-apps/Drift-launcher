@@ -232,10 +232,6 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
-    private fun parseThemeMode(raw: String?): ThemeMode {
-        return ThemeMode.entries.firstOrNull { it.name == raw } ?: ThemeMode.AMOLED_DARK
-    }
-
     private fun parseChallengeType(raw: String?): ChallengeType {
         return ChallengeType.entries.firstOrNull { it.name == raw } ?: ChallengeType.RANDOM
     }
@@ -293,6 +289,7 @@ class LauncherPreferences(private val context: Context) {
         const val MAX_HOME_APPS = 6
         const val MAX_ESSENTIAL_APPS = 3
 
+        private const val LEGACY_THEME_MODE_AMOLED_DARK = "AMOLED_DARK"
         private const val DEFAULT_AGGRESSIVENESS = 0.5f
         private const val DEFAULT_WIDGET_HEIGHT_DP = 180
         private const val MIN_WIDGET_HEIGHT_DP = 100
@@ -305,5 +302,13 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_RESTRICTED_PACKAGES = stringSetPreferencesKey("restricted_packages")
         private val KEY_CHALLENGE_TYPE = stringPreferencesKey("challenge_type")
         private val KEY_SAVED_WIDGETS = stringPreferencesKey("saved_widgets")
+
+        internal fun parseThemeMode(raw: String?): ThemeMode {
+            val normalized = raw?.trim()
+            return when (normalized) {
+                LEGACY_THEME_MODE_AMOLED_DARK -> ThemeMode.DARK
+                else -> ThemeMode.entries.firstOrNull { it.name == normalized } ?: ThemeMode.DARK
+            }
+        }
     }
 }

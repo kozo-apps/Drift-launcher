@@ -14,13 +14,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.madebykozo.driftlauncher.model.ThemeMode
 
-private val AmoledSurfaceContainerLowest = Color.Black
-private val AmoledSurfaceContainerLow = Color(0xFF0A0A0D)
-private val AmoledSurfaceContainer = Color(0xFF121216)
-private val AmoledSurfaceContainerHigh = Color(0xFF1A1A20)
-private val AmoledSurfaceContainerHighest = Color(0xFF23232B)
+val DarkGridBackgroundColor = Color(0xFF1B1C20)
+val DarkGridDotColor = Color(0xFF4A4D58)
+val LightGridBackgroundColor = Color(0xFFF5F5F7)
+val LightGridDotColor = Color(0xFFB5B9C4)
 
-private val ExpressiveAmoledDarkColorScheme = darkColorScheme(
+private val DarkSurfaceContainerLowest = Color(0xFF16171A)
+private val DarkSurfaceContainerLow = Color(0xFF212328)
+private val DarkSurfaceContainer = Color(0xFF26282F)
+private val DarkSurfaceContainerHigh = Color(0xFF2E3038)
+private val DarkSurfaceContainerHighest = Color(0xFF363943)
+
+private val LightSurfaceContainerLowest = Color(0xFFFFFFFF)
+private val LightSurfaceContainerLow = Color(0xFFEFEFF3)
+private val LightSurfaceContainer = Color(0xFFE9E9EE)
+private val LightSurfaceContainerHigh = Color(0xFFE2E2E8)
+private val LightSurfaceContainerHighest = Color(0xFFDBDCE3)
+
+private val ExpressiveDarkGridColorScheme = darkColorScheme(
     primary = Color(0xFFC4B5FD),
     onPrimary = Color(0xFF241459),
     primaryContainer = Color(0xFF3C2A7A),
@@ -33,21 +44,21 @@ private val ExpressiveAmoledDarkColorScheme = darkColorScheme(
     onTertiary = Color(0xFF5A161D),
     tertiaryContainer = Color(0xFF7A2932),
     onTertiaryContainer = Color(0xFFFFDADA),
-    background = Color.Black,
-    onBackground = Color(0xFFF5F4FA),
-    surface = Color.Black,
-    onSurface = Color(0xFFF5F4FA),
-    surfaceVariant = Color(0xFF1D1C24),
-    onSurfaceVariant = Color(0xFFC6C4D0),
-    surfaceContainerLowest = AmoledSurfaceContainerLowest,
-    surfaceContainerLow = AmoledSurfaceContainerLow,
-    surfaceContainer = AmoledSurfaceContainer,
-    surfaceContainerHigh = AmoledSurfaceContainerHigh,
-    surfaceContainerHighest = AmoledSurfaceContainerHighest,
-    outline = Color(0xFF8F8D9B),
-    outlineVariant = Color(0xFF33323D),
-    inverseSurface = Color(0xFFF5F4FA),
-    inverseOnSurface = Color(0xFF1A1A20),
+    background = DarkGridBackgroundColor,
+    onBackground = Color(0xFFF3F4F8),
+    surface = DarkGridBackgroundColor,
+    onSurface = Color(0xFFF3F4F8),
+    surfaceVariant = Color(0xFF2B2D36),
+    onSurfaceVariant = Color(0xFFC5C7D2),
+    surfaceContainerLowest = DarkSurfaceContainerLowest,
+    surfaceContainerLow = DarkSurfaceContainerLow,
+    surfaceContainer = DarkSurfaceContainer,
+    surfaceContainerHigh = DarkSurfaceContainerHigh,
+    surfaceContainerHighest = DarkSurfaceContainerHighest,
+    outline = Color(0xFF8E91A0),
+    outlineVariant = Color(0xFF3E414D),
+    inverseSurface = Color(0xFFF3F4F8),
+    inverseOnSurface = Color(0xFF212328),
     inversePrimary = Color(0xFF5643A3),
     error = Color(0xFFFFB4AB),
     onError = Color(0xFF690005),
@@ -57,7 +68,7 @@ private val ExpressiveAmoledDarkColorScheme = darkColorScheme(
 
 @Composable
 fun isDarkThemeActive(themeMode: ThemeMode): Boolean = when (themeMode) {
-    ThemeMode.AMOLED_DARK -> true
+    ThemeMode.DARK -> true
     ThemeMode.LIGHT -> false
     ThemeMode.SYSTEM -> isSystemInDarkTheme()
 }
@@ -75,20 +86,36 @@ fun DriftLauncherTheme(
     val colorScheme = when {
         darkTheme && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             dynamicDarkColorScheme(context).copy(
-                background = Color.Black,
-                surface = Color.Black,
-                surfaceContainerLowest = AmoledSurfaceContainerLowest,
-                surfaceContainerLow = AmoledSurfaceContainerLow,
-                surfaceContainer = AmoledSurfaceContainer,
-                surfaceContainerHigh = AmoledSurfaceContainerHigh,
-                surfaceContainerHighest = AmoledSurfaceContainerHighest
+                background = DarkGridBackgroundColor,
+                surface = DarkGridBackgroundColor,
+                surfaceContainerLowest = DarkSurfaceContainerLowest,
+                surfaceContainerLow = DarkSurfaceContainerLow,
+                surfaceContainer = DarkSurfaceContainer,
+                surfaceContainerHigh = DarkSurfaceContainerHigh,
+                surfaceContainerHighest = DarkSurfaceContainerHighest
             )
         }
-        darkTheme -> ExpressiveAmoledDarkColorScheme
+        darkTheme -> ExpressiveDarkGridColorScheme
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            dynamicLightColorScheme(context)
+            dynamicLightColorScheme(context).copy(
+                background = LightGridBackgroundColor,
+                surface = LightGridBackgroundColor,
+                surfaceContainerLowest = LightSurfaceContainerLowest,
+                surfaceContainerLow = LightSurfaceContainerLow,
+                surfaceContainer = LightSurfaceContainer,
+                surfaceContainerHigh = LightSurfaceContainerHigh,
+                surfaceContainerHighest = LightSurfaceContainerHighest
+            )
         }
-        else -> expressiveLightColorScheme()
+        else -> expressiveLightColorScheme().copy(
+            background = LightGridBackgroundColor,
+            surface = LightGridBackgroundColor,
+            surfaceContainerLowest = LightSurfaceContainerLowest,
+            surfaceContainerLow = LightSurfaceContainerLow,
+            surfaceContainer = LightSurfaceContainer,
+            surfaceContainerHigh = LightSurfaceContainerHigh,
+            surfaceContainerHighest = LightSurfaceContainerHighest
+        )
     }
 
     MaterialExpressiveTheme(

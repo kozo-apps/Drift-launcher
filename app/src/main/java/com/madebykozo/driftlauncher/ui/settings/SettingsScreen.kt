@@ -28,13 +28,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PhotoCamera
@@ -167,10 +167,10 @@ fun SettingsScreen(
                 SettingsSectionCard(
                     icon = Icons.Rounded.Palette,
                     title = "Appearance",
-                    subtitle = "Choose your launcher theme"
+                    subtitle = "Choose between the matte dark-grey dot-grid, light, or system theme"
                 ) {
                     val themeOptions = listOf(
-                        ThemeMode.AMOLED_DARK to "AMOLED Dark",
+                        ThemeMode.DARK to "Dark (Grid)",
                         ThemeMode.LIGHT to "Light",
                         ThemeMode.SYSTEM to "System"
                     )
@@ -205,7 +205,7 @@ fun SettingsScreen(
                 SettingsSectionCard(
                     icon = Icons.Rounded.Tune,
                     title = "Drift & Usage Friction",
-                    subtitle = "Control how strongly heavily used apps drift away"
+                    subtitle = "Scales grid-hop frequency, speed, distance, nav-bar shifting, and evasive jumps alongside daily app usage."
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -318,7 +318,7 @@ fun SettingsScreen(
                 SettingsSectionCard(
                     icon = Icons.Rounded.BubbleChart,
                     title = "Main Screen Floating Apps",
-                    subtitle = "Hold any app in Search to add it to the Main screen (up to 6).",
+                    subtitle = "Hold any app in Search to add or remove it from the Main screen (up to 6).",
                     trailingBadge = "${settings.homePackages.size} / $MAX_FLOATING_HOME_APPS"
                 ) {
                     if (settings.homePackages.isEmpty()) {
@@ -488,7 +488,7 @@ fun SettingsScreen(
                             contentPadding = PaddingValues(vertical = 14.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.OpenInNew,
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )

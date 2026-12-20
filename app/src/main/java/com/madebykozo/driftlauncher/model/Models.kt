@@ -1,10 +1,14 @@
 package com.madebykozo.driftlauncher.model
 
-enum class ThemeMode { AMOLED_DARK, LIGHT, SYSTEM }
+const val GRID_SPACING_DP: Int = 28
+
+enum class ThemeMode { DARK, LIGHT, SYSTEM }
 
 enum class ChallengeType { MATH, CODING_MCQ, RANDOM }
 
 enum class MorphBarMode { SEARCH_ICON, ADD_WIDGET_PILL, ADD_WIDGET_CIRCLE, SEARCH_INPUT }
+
+enum class HomePinResult { ADDED, REMOVED, FULL }
 
 data class AppInfo(
     val packageName: String,
@@ -19,13 +23,34 @@ data class SavedWidget(
 )
 
 data class LauncherSettings(
-    val themeMode: ThemeMode = ThemeMode.AMOLED_DARK,
+    val themeMode: ThemeMode = ThemeMode.DARK,
     val aggressiveness: Float = 0.5f,
     val homePackages: List<String> = emptyList(),
     val essentialPackages: List<String> = emptyList(),
     val restrictedPackages: Set<String> = emptySet(),
     val challengeType: ChallengeType = ChallengeType.RANDOM,
     val savedWidgets: List<SavedWidget> = emptyList()
+)
+
+data class GridAppState(
+    val packageName: String,
+    val gridCol: Int,
+    val gridRow: Int,
+    val currentX: Float,
+    val currentY: Float,
+    val isMoving: Boolean = false,
+    val isHeld: Boolean = false,
+    val evasionCooldownMs: Long = 0L,
+    val shakeTrigger: Long = 0L
+)
+
+data class NavBarDriftState(
+    val searchCenterX: Float,
+    val pillCenterX: Float,
+    val searchWidth: Float,
+    val pillWidth: Float,
+    val isMoving: Boolean = false,
+    val searchOnLeft: Boolean = true
 )
 
 sealed interface ChallengeQuestion
