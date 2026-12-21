@@ -181,6 +181,78 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
+    suspend fun pruneRemovedPackage(packageName: String) {
+        val normalized = packageName.trim()
+        if (normalized.isBlank()) return
+
+        dataStore.edit { prefs ->
+            val currentHome = decodePackageList(prefs[KEY_HOME_PACKAGES], MAX_HOME_APPS)
+            val prunedHome = prunePackageList(currentHome, normalized)
+            if (prunedHome != currentHome) {
+                prefs[KEY_HOME_PACKAGES] = encodePackageList(prunedHome, MAX_HOME_APPS)
+            }
+
+            val currentEssential = decodePackageList(
+                prefs[KEY_ESSENTIAL_PACKAGES],
+                MAX_ESSENTIAL_APPS
+            )
+            val prunedEssential = prunePackageList(currentEssential, normalized)
+            if (prunedEssential != currentEssential) {
+                prefs[KEY_ESSENTIAL_PACKAGES] = encodePackageList(
+                    prunedEssential,
+                    MAX_ESSENTIAL_APPS
+                )
+            }
+
+            val currentRestricted = (prefs[KEY_RESTRICTED_PACKAGES] ?: emptySet())
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val prunedRestricted = prunePackageSet(currentRestricted, normalized)
+            if (prunedRestricted != currentRestricted) {
+                prefs[KEY_RESTRICTED_PACKAGES] = prunedRestricted
+            }
+        }
+    }
+
+    suspend fun pruneMissingPackages(installedPackages: Set<String>) {
+        val normalizedInstalled = installedPackages
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toSet()
+        if (normalizedInstalled.isEmpty()) return
+
+        dataStore.edit { prefs ->
+            val currentHome = decodePackageList(prefs[KEY_HOME_PACKAGES], MAX_HOME_APPS)
+            val prunedHome = pruneMissingFromList(currentHome, normalizedInstalled)
+            if (prunedHome != currentHome) {
+                prefs[KEY_HOME_PACKAGES] = encodePackageList(prunedHome, MAX_HOME_APPS)
+            }
+
+            val currentEssential = decodePackageList(
+                prefs[KEY_ESSENTIAL_PACKAGES],
+                MAX_ESSENTIAL_APPS
+            )
+            val prunedEssential = pruneMissingFromList(currentEssential, normalizedInstalled)
+            if (prunedEssential != currentEssential) {
+                prefs[KEY_ESSENTIAL_PACKAGES] = encodePackageList(
+                    prunedEssential,
+                    MAX_ESSENTIAL_APPS
+                )
+            }
+
+            val currentRestricted = (prefs[KEY_RESTRICTED_PACKAGES] ?: emptySet())
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .toSet()
+            val prunedRestricted = pruneMissingFromSet(currentRestricted, normalizedInstalled)
+            if (prunedRestricted != currentRestricted) {
+                prefs[KEY_RESTRICTED_PACKAGES] = prunedRestricted
+            }
+        }
+    }
+
     suspend fun setChallengeType(type: ChallengeType) {
         dataStore.edit { prefs ->
             prefs[KEY_CHALLENGE_TYPE] = type.name
@@ -401,6 +473,34 @@ class LauncherPreferences(private val context: Context) {
                 LEGACY_THEME_MODE_AMOLED_DARK -> ThemeMode.DARK
                 else -> ThemeMode.entries.firstOrNull { it.name == normalized } ?: ThemeMode.DARK
             }
+        }
+
+        internal fun prunePackageList(list: List<String>, removedPackage: String): List<String> {
+            val normalized = removedPackage.trim()
+            if (normalized.isBlank()) return list
+            return list.filterNot { it.trim() == normalized }
+        }
+
+        internal fun prunePackageSet(set: Set<String>, removedPackage: String): Set<String> {
+            val normalized = removedPackage.trim()
+            if (normalized.isBlank()) return set
+            return set.filterNotTo(LinkedHashSet(set.size)) { it.trim() == normalized }
+        }
+
+        internal fun pruneMissingFromList(
+            list: List<String>,
+            installedPackages: Set<String>
+        ): List<String> {
+            if (installedPackages.isEmpty()) return list
+            return list.filter { it.trim() in installedPackages }
+        }
+
+        internal fun pruneMissingFromSet(
+            set: Set<String>,
+            installedPackages: Set<String>
+        ): Set<String> {
+            if (installedPackages.isEmpty()) return set
+            return set.filterTo(LinkedHashSet(set.size)) { it.trim() in installedPackages }
         }
     }
 }

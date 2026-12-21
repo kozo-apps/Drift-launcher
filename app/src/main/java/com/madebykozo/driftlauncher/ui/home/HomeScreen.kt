@@ -116,6 +116,7 @@ fun HomeScreen(
     monochromeIcons: Boolean,
     isFullScreen: Boolean,
     hideFloatingAppsForSearch: Boolean,
+    sharedRotationDegrees: Float,
     haptics: HapticFeedbackController,
     navBarState: NavBarDriftState,
     onNavBarMetricsChanged: (containerWidthPx: Float, searchWidthPx: Float, pillWidthPx: Float) -> Unit,
@@ -137,7 +138,6 @@ fun HomeScreen(
 
     val physicsEngine = remember { FloatingPhysicsEngine() }
     var statesByPackage by remember { mutableStateOf<Map<String, GridAppState>>(emptyMap()) }
-    var rotationElapsedSeconds by remember { mutableFloatStateOf(0f) }
     var lastReportedPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
 
     var hintMessage by remember { mutableStateOf<String?>(null) }
@@ -313,7 +313,6 @@ fun HomeScreen(
                         ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
                     }
                     lastFrameNanos = frameNanos
-                    rotationElapsedSeconds += dtSeconds
 
                     if (currentBounds.widthPx > 0f && currentBounds.heightPx > 0f) {
                         val stepped = physicsEngine.step(
@@ -383,7 +382,7 @@ fun HomeScreen(
                             iconSizePx = iconSizePx,
                             ringPaddingPx = ringPaddingPx,
                             stateProvider = { statesByPackage[app.packageName] },
-                            elapsedSecondsProvider = { rotationElapsedSeconds },
+                            sharedRotationDegrees = sharedRotationDegrees,
                             onPointerTouch = { pointerX, pointerY, nowMs ->
                                 val usageMs = latestUsageMap[app.packageName] ?: 0L
                                 val evaded = physicsEngine.onPointerTouch(
@@ -512,7 +511,7 @@ private fun FloatingAppNode(
     iconSizePx: Float,
     ringPaddingPx: Float,
     stateProvider: () -> GridAppState?,
-    elapsedSecondsProvider: () -> Float,
+    sharedRotationDegrees: Float,
     onPointerTouch: (Float, Float, Long) -> Boolean,
     onSetHeld: (Boolean, Long) -> Unit,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
@@ -717,13 +716,14 @@ private fun FloatingAppNode(
                 }
         ) {
             FloatingRotatingShapeContent(
+                packageName = app.packageName,
                 icon = icon,
                 label = app.label,
                 shapeIndex = shapeIndex,
                 monochromeIcons = monochromeIcons,
                 isHeld = isHeld,
                 holdProgress = holdProgress,
-                elapsedSecondsProvider = elapsedSecondsProvider
+                sharedRotationDegrees = sharedRotationDegrees
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
@@ -746,15 +746,19 @@ private fun FloatingAppNode(
 
 @Composable
 private fun BoxScope.FloatingRotatingShapeContent(
+    packageName: String,
     icon: ImageBitmap?,
     label: String,
     shapeIndex: Int,
     monochromeIcons: Boolean,
     isHeld: Boolean,
     holdProgress: Float,
-    elapsedSecondsProvider: () -> Float
+    sharedRotationDegrees: Float
 ) {
-    val rotationDeg = computeFloatingShapeRotationDegrees(shapeIndex, elapsedSecondsProvider())
+    val rotationDeg = computeSharedPackageRotationDegrees(
+        packageName = packageName,
+        sharedRotationDegrees = sharedRotationDegrees
+    )
     ExpressiveAppIcon(
         icon = icon,
         label = label,
@@ -775,12 +779,13 @@ private fun BoxScope.FloatingRotatingShapeContent(
     }
 }
 
-private fun computeFloatingShapeRotationDegrees(shapeIndex: Int, elapsedSeconds: Float): Float {
-    val direction = if (shapeIndex % 2 == 0) 1f else -1f
-    val speedDegPerSec = 7.2f + (Math.floorMod(shapeIndex, 4) * 0.85f)
-    val initialPhase = (shapeIndex * 37f) % 360f
-    val raw = initialPhase + elapsedSeconds * direction * speedDegPerSec
-    return ((raw % 360f) + 360f) % 360f
+private fun computeSharedPackageRotationDegrees(
+    packageName: String,
+    sharedRotationDegrees: Float
+): Float {
+    val packagePhaseOffset = Math.floorMod(packageName.hashCode(), 360).toFloat()
+    val raw = (sharedRotationDegrees + packagePhaseOffset) % 360f
+    return if (raw < 0f) raw + 360f else raw
 }
 
 @Composable

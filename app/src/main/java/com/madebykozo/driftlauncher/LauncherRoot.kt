@@ -53,6 +53,7 @@ import com.madebykozo.driftlauncher.model.HomePinResult
 import com.madebykozo.driftlauncher.model.LauncherSettings
 import com.madebykozo.driftlauncher.model.MorphBarMode
 import com.madebykozo.driftlauncher.model.NavBarDriftState
+import com.madebykozo.driftlauncher.model.SearchMode
 import com.madebykozo.driftlauncher.model.StatusSnapshot
 import com.madebykozo.driftlauncher.model.TopPillMode
 import com.madebykozo.driftlauncher.service.LauncherNotificationListener
@@ -76,6 +77,7 @@ import kotlinx.coroutines.withContext
 // Reversed pager direction: Page 0 = Panels (left), Page 1 = Home (default landing page).
 private const val PAGE_PANELS = 0
 private const val PAGE_HOME = 1
+private const val SHARED_ROTATION_DEG_PER_SECOND = 8.5f
 
 private data class PendingChallenge(
     val app: AppInfo,
@@ -103,6 +105,31 @@ fun LauncherRoot(
     )
     val allApps by appRepository.installedAppsFlow.collectAsStateWithLifecycle()
     val rawNotificationCount by LauncherNotificationListener.activeNotificationCount.collectAsStateWithLifecycle()
+
+    // Single root-level continuous rotation clock shared between HomeScreen and SearchScreen for zero-jump continuity.
+    var sharedRotationDegrees by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        var lastFrameNanos = 0L
+        while (isActive) {
+            withFrameNanos { frameNanos ->
+                if (lastFrameNanos != 0L) {
+                    val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                        .coerceIn(0f, 0.1f)
+                    sharedRotationDegrees =
+                        (sharedRotationDegrees + dtSeconds * SHARED_ROTATION_DEG_PER_SECOND) % 360f
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
+    }
+
+    // Prune uninstalled packages from saved preferences whenever installed app inventory refreshes.
+    LaunchedEffect(allApps) {
+        if (allApps.isNotEmpty()) {
+            val installedSet = allApps.mapTo(HashSet(allApps.size)) { it.packageName }
+            preferences.pruneMissingPackages(installedSet)
+        }
+    }
 
     var hasUsageAccess by remember { mutableStateOf(false) }
     var hasNotificationAccess by remember { mutableStateOf(false) }
@@ -177,9 +204,18 @@ fun LauncherRoot(
     val density = LocalDensity.current
     val pagerState = rememberPagerState(initialPage = PAGE_HOME, pageCount = { 2 })
 
+    // Track each arrival onto Page 0 (Panels) so MorphingActionBar briefly shows "Add Panel" before shrinking to +.
+    var panelEntryTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(pagerState.settledPage) {
+        if (pagerState.settledPage == PAGE_PANELS) {
+            panelEntryTick++
+        }
+    }
+
     // Search open/close handoff: SearchScreen stays mounted during its close glide back to Home coordinates.
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var isSearchOverlayMounted by rememberSaveable { mutableStateOf(false) }
+    var searchMode by rememberSaveable { mutableStateOf(SearchMode.NORMAL) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchRiseSettled by remember { mutableStateOf(false) }
     var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -190,7 +226,8 @@ fun LauncherRoot(
     // Shared Home app centers reported by HomeScreen for smooth Search open/close glides.
     var homeAppPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
 
-    fun openSearch() {
+    fun openSearch(mode: SearchMode) {
+        searchMode = mode
         isSearchRiseSettled = false
         isSearchOverlayMounted = true
         isSearchOpen = true
@@ -205,6 +242,7 @@ fun LauncherRoot(
         isSearchOpen = false
         isSearchOverlayMounted = false
         isSearchRiseSettled = false
+        searchMode = SearchMode.NORMAL
         searchQuery = ""
     }
 
@@ -374,17 +412,18 @@ fun LauncherRoot(
 
     DriftLauncherTheme(themeMode = settings.themeMode) {
         val hasWidgets = settings.savedWidgets.isNotEmpty()
+        val isOnPanelPage = pagerState.currentPage == PAGE_PANELS
         val morphBarMode = when {
             isSearchOpen -> MorphBarMode.SEARCH_INPUT
-            pagerState.currentPage == PAGE_PANELS && hasWidgets -> MorphBarMode.ADD_WIDGET_CIRCLE
-            pagerState.currentPage == PAGE_PANELS -> MorphBarMode.ADD_WIDGET_PILL
+            isOnPanelPage && hasWidgets -> MorphBarMode.ADD_WIDGET_CIRCLE
+            isOnPanelPage -> MorphBarMode.ADD_WIDGET_PILL
             else -> MorphBarMode.SEARCH_ICON
         }
 
         val topPillMode = when {
             isSettingsOpen -> TopPillMode.HIDDEN
             isSearchOpen -> TopPillMode.SETTINGS
-            pagerState.currentPage == PAGE_PANELS -> TopPillMode.PANEL_EDIT
+            isOnPanelPage -> TopPillMode.PANEL_EDIT
             settings.isFullScreen -> TopPillMode.STATUS
             else -> TopPillMode.HIDDEN
         }
@@ -442,6 +481,7 @@ fun LauncherRoot(
                         monochromeIcons = settings.monochromeIcons,
                         isFullScreen = settings.isFullScreen,
                         hideFloatingAppsForSearch = hideFloatingAppsForSearch,
+                        sharedRotationDegrees = sharedRotationDegrees,
                         haptics = haptics,
                         navBarState = navBarState,
                         onNavBarMetricsChanged = { containerWidthPx, searchWidthPx, pillWidthPx ->
@@ -479,6 +519,7 @@ fun LauncherRoot(
             if (isSearchOverlayMounted && !isSettingsOpen) {
                 SearchScreen(
                     isSearchOpen = isSearchOpen,
+                    searchMode = searchMode,
                     allApps = allApps,
                     homePackages = settings.homePackages,
                     homeAppPositions = homeAppPositions,
@@ -486,9 +527,14 @@ fun LauncherRoot(
                     cachedImeHeightDp = settings.cachedImeHeightDp,
                     monochromeIcons = settings.monochromeIcons,
                     isSearchRiseSettled = isSearchRiseSettled,
+                    sharedRotationDegrees = sharedRotationDegrees,
                     haptics = haptics,
                     getAppIcon = appRepository::getAppIcon,
+                    isAppUninstallable = appRepository::isUninstallable,
                     onAppTap = ::launchWithFriction,
+                    onUninstallApp = { app ->
+                        appRepository.requestUninstall(app.packageName)
+                    },
                     onToggleHomeApp = { app ->
                         when {
                             app.packageName in settings.homePackages -> {
@@ -511,6 +557,7 @@ fun LauncherRoot(
                     onCloseTransitionFinished = {
                         if (!isSearchOpen) {
                             isSearchOverlayMounted = false
+                            searchMode = SearchMode.NORMAL
                             searchQuery = ""
                         }
                     },
@@ -540,12 +587,16 @@ fun LauncherRoot(
                     widgetPageFraction = widgetPageFraction,
                     searchCenterXPx = navBarState.searchCenterX.takeIf { it > 0f },
                     hasWidgets = hasWidgets,
+                    isOnPanelPage = isOnPanelPage,
+                    panelEntryTick = panelEntryTick,
                     isSearchOpen = isSearchOpen,
+                    searchMode = searchMode,
                     searchQuery = searchQuery,
                     cachedImeHeightDp = settings.cachedImeHeightDp,
                     haptics = haptics,
                     onSearchQueryChange = { searchQuery = it },
-                    onSearchIconClick = ::openSearch,
+                    onSearchIconClick = { openSearch(SearchMode.NORMAL) },
+                    onSearchLongPress = { openSearch(SearchMode.UNINSTALL) },
                     onAddWidgetClick = { showWidgetPicker = true },
                     onClearOrCloseSearch = {
                         if (searchQuery.isNotEmpty()) {

@@ -12,6 +12,8 @@ enum class TopPillMode { STATUS, PANEL_EDIT, SETTINGS, HIDDEN }
 
 enum class HomePinResult { ADDED, REMOVED, FULL }
 
+enum class SearchMode { NORMAL, UNINSTALL }
+
 data class StatusSnapshot(
     val timeText: String,
     val batteryPercent: Int,

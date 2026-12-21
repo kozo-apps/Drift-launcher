@@ -17,12 +17,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import com.madebykozo.driftlauncher.data.AppRepository
 import com.madebykozo.driftlauncher.data.LauncherPreferences
 import com.madebykozo.driftlauncher.data.UsageStatsRepository
 import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.service.LauncherNotificationListener
 import com.madebykozo.driftlauncher.ui.widgets.WidgetHostController
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -48,7 +50,11 @@ class MainActivity : ComponentActivity() {
         applyFullScreenMode(isFullScreen = currentFullScreen)
 
         preferences = LauncherPreferences(applicationContext)
-        appRepository = AppRepository(applicationContext)
+        appRepository = AppRepository(applicationContext) { removedPackage ->
+            lifecycleScope.launch {
+                preferences.pruneRemovedPackage(removedPackage)
+            }
+        }
         usageStatsRepository = UsageStatsRepository(applicationContext)
         widgetHostController = WidgetHostController(this)
         hapticFeedbackController = HapticFeedbackController(applicationContext)

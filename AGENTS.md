@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: `4` for `v0.1.0-alpha.4` (started at `1`; **strictly increment by `+1`** on every release).
-- **`versionName`**: `"0.1.0-alpha.4"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `5` for `v0.1.0-alpha.5` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-alpha.5"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -37,8 +37,8 @@ CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and 
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 4,
-  "versionName": "0.1.0-alpha.4",
+  "versionCode": 5,
+  "versionName": "0.1.0-alpha.5",
   "buildType": "debug"
 }
 ```
@@ -49,6 +49,7 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
   - `android.permission.QUERY_ALL_PACKAGES` with `tools:ignore="QueryAllPackagesPermission"`
   - `android.permission.PACKAGE_USAGE_STATS` with `tools:ignore="ProtectedPermissions"`
   - `android.permission.VIBRATE`
+  - `android.permission.REQUEST_DELETE_PACKAGES`
 - `MainActivity`:
   - `android:exported="true"`
   - `android:launchMode="singleTask"`
@@ -74,7 +75,7 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
 
 Core domain models live in `app/src/main/java/com/madebykozo/driftlauncher/model/Models.kt`:
 - Constants: `GRID_SPACING_DP = 48` (single source of truth for sparse dot grid drawing and physics anchor snapping)
-- Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `TopPillMode` (`STATUS`, `PANEL_EDIT`, `SETTINGS`, `HIDDEN`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`)
+- Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `TopPillMode` (`STATUS`, `PANEL_EDIT`, `SETTINGS`, `HIDDEN`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`), `SearchMode` (`NORMAL`, `UNINSTALL`)
 - Data classes: `StatusSnapshot`, `AppInfo`, `SavedWidget` (with `spanColumns: Int = 2`, `1` = half width, `2` = full width), `LauncherSettings` (with `isFullScreen: Boolean = true`, `monochromeIcons: Boolean = false`, `cachedImeHeightDp: Int = 300`), `GridAppState`, `NavBarDriftState`
 - Challenge hierarchy: `sealed interface ChallengeQuestion`, `MathQuestion`, `CodingMcqQuestion`
 
@@ -86,6 +87,9 @@ Haptic feedback contract lives in `app/src/main/java/com/madebykozo/driftlaunche
   - `onHoldProgress(progress: Float)`: stepped monotonically escalating micro-pulses across `0f..1f` (`0.12f..0.94f`, amplitude `40..185` / `8ms..16ms`, or `7ms..18ms` `DEFAULT_AMPLITUDE` fallback), never re-firing already-crossed steps and resetting when `progress <= 0f`.
   - `onHoldComplete()`: distinct strong completion pulse (`24ms`, amplitude `225`, or `EFFECT_HEAVY_CLICK` on API 29+ / `24ms` `DEFAULT_AMPLITUDE` on API 26–28) and resets hold-step state.
   - `cancelHold()`: cancels active vibration and resets hold-step state.
+
+Shared shape rotation contract:
+- **`sharedRotationDegrees: Float`**: Root-level monotonically advancing continuous angle in degrees owned by `LauncherRoot` and passed into both `HomeScreen` and `SearchScreen`. Every app's outer shape angle is computed deterministically using the same per-package phase offset formula (`Math.floorMod(packageName.hashCode(), 360)` added to `sharedRotationDegrees`, normalized to `[0f, 360f)`) keyed strictly on `packageName` (never list or shape index) and passed to both `ExpressiveAppIcon` and `ShapeProgressRing` so Home ↔ Search transitions have zero rotation jump.
 
 Navigation pager direction (reversed):
 - **`Page 0` = Widget** (`WidgetPage`)

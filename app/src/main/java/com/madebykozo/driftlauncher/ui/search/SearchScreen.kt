@@ -1,6 +1,7 @@
 package com.madebykozo.driftlauncher.ui.search
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -63,11 +64,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -81,6 +85,7 @@ import com.madebykozo.driftlauncher.domain.SearchWavyMotion
 import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.model.AppInfo
 import com.madebykozo.driftlauncher.model.HomePinResult
+import com.madebykozo.driftlauncher.model.SearchMode
 import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
 import kotlinx.coroutines.delay
@@ -95,6 +100,8 @@ private val TOP_PILL_CLEARANCE = 68.dp
 
 // 64.dp narrower search bar + 16.dp bottom margin + 16.dp breathing gap above the bar
 private val SEARCH_BAR_CLEARANCE = 96.dp
+private val UNINSTALL_CONTAINER_DARK = Color(0xFF2D1C1D)
+private val UNINSTALL_CONTAINER_LIGHT = Color(0xFFFCE8E6)
 private const val CLUSTER_COLUMNS = 3
 private const val MAX_HOME_APPS = 6
 private const val OPEN_GLIDE_DURATION_MS = 560
@@ -118,6 +125,7 @@ private data class SearchDisplayEntry(
 @Composable
 fun SearchScreen(
     isSearchOpen: Boolean,
+    searchMode: SearchMode,
     allApps: List<AppInfo>,
     homePackages: List<String>,
     homeAppPositions: Map<String, Offset>,
@@ -125,19 +133,36 @@ fun SearchScreen(
     cachedImeHeightDp: Int,
     monochromeIcons: Boolean,
     isSearchRiseSettled: Boolean,
+    sharedRotationDegrees: Float,
     haptics: HapticFeedbackController,
     getAppIcon: (String) -> ImageBitmap?,
+    isAppUninstallable: (String) -> Boolean,
     onAppTap: (AppInfo) -> Unit,
+    onUninstallApp: (AppInfo) -> Unit,
     onToggleHomeApp: (AppInfo) -> HomePinResult,
     onTouchWarpChanged: (position: Offset?, intensity: Float) -> Unit,
     onCloseTransitionFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val ownPackageName = context.packageName
     val density = LocalDensity.current
     val maxRadiusPx = with(density) { SearchWavyMotion.MAX_RADIUS_DP.dp.toPx() }
     val latestHaptics by rememberUpdatedState(haptics)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
     val latestOnCloseTransitionFinished by rememberUpdatedState(onCloseTransitionFinished)
+
+    val isUninstallMode = searchMode == SearchMode.UNINSTALL
+    val isDarkSurface = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val iconContainerColor by animateColorAsState(
+        targetValue = if (isUninstallMode) {
+            if (isDarkSurface) UNINSTALL_CONTAINER_DARK else UNINSTALL_CONTAINER_LIGHT
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "search_icon_container_color"
+    )
 
     // Snapshot initial Home positions while always preferring live homeAppPositions (e.g. newly added Home apps).
     val initialHomePositions = remember { homeAppPositions.toMap() }
@@ -152,25 +177,60 @@ fun SearchScreen(
 
     val trimmedQuery = searchQuery.trim()
     val homePackageSet = remember(homePackages) { homePackages.toSet() }
-    val homeIndexByPackage = remember(homePackages) {
-        homePackages.take(MAX_HOME_APPS).withIndex().associate { (idx, pkg) -> pkg to idx }
-    }
     val appsByPackage = remember(allApps) { allApps.associateBy { it.packageName } }
+    val homeIndexByPackage = remember(homePackages, appsByPackage) {
+        homePackages
+            .mapNotNull { pkg -> appsByPackage[pkg] }
+            .take(MAX_HOME_APPS)
+            .withIndex()
+            .associate { (idx, app) -> app.packageName to idx }
+    }
 
-    // Empty query shows Main screen apps (up to 6).
-    // Non-empty query matches across both installed apps and Home apps (deduplicated, Home-pinned first, never auto-opening).
-    val displayedEntries = remember(allApps, appsByPackage, homePackages, homePackageSet, homeIndexByPackage, trimmedQuery) {
+    // Normal mode: empty query shows Main screen apps (up to 6); non-empty query searches all installed + Home apps.
+    // Uninstall mode: excludes launcher's own package and filters strictly to uninstallable apps.
+    val displayedEntries = remember(
+        allApps,
+        appsByPackage,
+        homePackages,
+        homePackageSet,
+        homeIndexByPackage,
+        trimmedQuery,
+        searchMode,
+        ownPackageName,
+        isAppUninstallable
+    ) {
+        val isEligible: (AppInfo) -> Boolean = if (searchMode == SearchMode.UNINSTALL) {
+            { app -> app.packageName != ownPackageName && isAppUninstallable(app.packageName) }
+        } else {
+            { true }
+        }
+
         if (trimmedQuery.isEmpty()) {
-            homePackages
+            val homeMatches = homePackages
                 .mapNotNull { pkg -> appsByPackage[pkg] }
+                .filter(isEligible)
                 .take(MAX_HOME_APPS)
-                .mapIndexed { index, app ->
+
+            if (searchMode == SearchMode.UNINSTALL && homeMatches.isEmpty()) {
+                allApps
+                    .filter(isEligible)
+                    .take(MAX_HOME_APPS)
+                    .mapIndexed { index, app ->
+                        SearchDisplayEntry(
+                            app = app,
+                            shapeIndex = homeIndexByPackage[app.packageName] ?: index,
+                            isPinnedToHome = app.packageName in homePackageSet
+                        )
+                    }
+            } else {
+                homeMatches.mapIndexed { index, app ->
                     SearchDisplayEntry(
                         app = app,
-                        shapeIndex = index,
+                        shapeIndex = homeIndexByPackage[app.packageName] ?: index,
                         isPinnedToHome = true
                     )
                 }
+            }
         } else {
             val seen = LinkedHashSet<String>()
             val pinnedMatches = ArrayList<AppInfo>()
@@ -178,12 +238,12 @@ fun SearchScreen(
 
             for (pkg in homePackages) {
                 val app = appsByPackage[pkg] ?: continue
-                if (matchesQuery(app, trimmedQuery) && seen.add(app.packageName)) {
+                if (isEligible(app) && matchesQuery(app, trimmedQuery) && seen.add(app.packageName)) {
                     pinnedMatches.add(app)
                 }
             }
             for (app in allApps) {
-                if (matchesQuery(app, trimmedQuery) && seen.add(app.packageName)) {
+                if (isEligible(app) && matchesQuery(app, trimmedQuery) && seen.add(app.packageName)) {
                     if (app.packageName in homePackageSet) {
                         pinnedMatches.add(app)
                     } else {
@@ -210,12 +270,13 @@ fun SearchScreen(
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(trimmedQuery) {
+    LaunchedEffect(trimmedQuery, searchMode) {
         if (trimmedQuery.isNotEmpty()) {
             listState.scrollToItem(0)
         }
     }
 
+    // Continuous local clock used strictly for SearchWavyMotion (never for outer shape rotation).
     var timeSeconds by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) {
         var startNanos = 0L
@@ -238,6 +299,12 @@ fun SearchScreen(
     LaunchedEffect(feedbackTriggerId) {
         if (feedbackMessage != null) {
             delay(FEEDBACK_DURATION_MS)
+            feedbackMessage = null
+        }
+    }
+
+    LaunchedEffect(searchMode) {
+        if (searchMode == SearchMode.UNINSTALL) {
             feedbackMessage = null
         }
     }
@@ -384,7 +451,7 @@ fun SearchScreen(
             ) {
                 // Floating confirmation pill (Added / Removed / Full) positioned cleanly above results
                 AnimatedVisibility(
-                    visible = feedbackMessage != null && isSearchOpen,
+                    visible = feedbackMessage != null && isSearchOpen && !isUninstallMode,
                     enter = fadeIn(tween(240)) + slideInVertically(tween(260)) { it / 2 },
                     exit = fadeOut(tween(220)) + slideOutVertically(tween(240)) { it / 2 },
                     modifier = Modifier.padding(bottom = 12.dp)
@@ -408,7 +475,7 @@ fun SearchScreen(
                 }
 
                 if (trimmedQuery.isEmpty()) {
-                    // Centered 3-column cluster of Home apps gliding from & back to their exact Home coordinates.
+                    // Centered 3-column cluster gliding from & back to exact Home coordinates when pinned.
                     // Kept unclipped during open/close glide so icons travel smoothly across the entire screen.
                     if (displayedRows.isNotEmpty()) {
                         val needsCompactScroll = availableHeight < 252.dp && isOpenSettled
@@ -437,15 +504,22 @@ fun SearchScreen(
                                 ) {
                                     rowEntries.forEach { entry ->
                                         key(entry.app.packageName) {
-                                            val homeCenter = homeAppPositions[entry.app.packageName]
-                                                ?: if (isSearchOpen) initialHomePositions[entry.app.packageName] else null
+                                            val homeCenter = if (entry.isPinnedToHome) {
+                                                homeAppPositions[entry.app.packageName]
+                                                    ?: if (isSearchOpen) initialHomePositions[entry.app.packageName] else null
+                                            } else {
+                                                null
+                                            }
                                             SearchAppItem(
                                                 app = entry.app,
                                                 shapeIndex = entry.shapeIndex,
                                                 isPinnedToHome = entry.isPinnedToHome,
                                                 showPinnedDot = false,
                                                 isSearchOpen = isSearchOpen,
+                                                searchMode = searchMode,
+                                                containerColor = iconContainerColor,
                                                 monochromeIcons = monochromeIcons,
+                                                sharedRotationDegrees = sharedRotationDegrees,
                                                 haptics = haptics,
                                                 icon = getAppIcon(entry.app.packageName),
                                                 itemWidth = itemWidth,
@@ -457,19 +531,27 @@ fun SearchScreen(
                                                 wavyActivationProvider = { wavyActivation },
                                                 timeSecondsProvider = { timeSeconds },
                                                 onTouchWarpChanged = latestOnTouchWarpChanged,
-                                                onTap = { onAppTap(entry.app) },
+                                                onTap = {
+                                                    if (isUninstallMode) {
+                                                        onUninstallApp(entry.app)
+                                                    } else {
+                                                        onAppTap(entry.app)
+                                                    }
+                                                },
                                                 onHoldToggleComplete = {
-                                                    when (onToggleHomeApp(entry.app)) {
-                                                        HomePinResult.ADDED -> {
-                                                            showFeedback("Added ${entry.app.label}")
-                                                        }
+                                                    if (!isUninstallMode) {
+                                                        when (onToggleHomeApp(entry.app)) {
+                                                            HomePinResult.ADDED -> {
+                                                                showFeedback("Added ${entry.app.label}")
+                                                            }
 
-                                                        HomePinResult.REMOVED -> {
-                                                            showFeedback("Removed ${entry.app.label}")
-                                                        }
+                                                            HomePinResult.REMOVED -> {
+                                                                showFeedback("Removed ${entry.app.label}")
+                                                            }
 
-                                                        HomePinResult.FULL -> {
-                                                            showFeedback("Main screen full ($MAX_HOME_APPS max)")
+                                                            HomePinResult.FULL -> {
+                                                                showFeedback("Main screen full ($MAX_HOME_APPS max)")
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -479,6 +561,16 @@ fun SearchScreen(
                                 }
                             }
                         }
+                    } else if (isUninstallMode) {
+                        Text(
+                            text = "No uninstallable apps",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .padding(bottom = 16.dp)
+                                .graphicsLayer { alpha = transitionProgress.value.coerceIn(0f, 1f) }
+                        )
                     }
                 } else if (displayedRows.isEmpty()) {
                     Text(
@@ -525,9 +617,12 @@ fun SearchScreen(
                                             app = entry.app,
                                             shapeIndex = entry.shapeIndex,
                                             isPinnedToHome = entry.isPinnedToHome,
-                                            showPinnedDot = entry.isPinnedToHome,
+                                            showPinnedDot = !isUninstallMode && entry.isPinnedToHome,
                                             isSearchOpen = isSearchOpen,
+                                            searchMode = searchMode,
+                                            containerColor = iconContainerColor,
                                             monochromeIcons = monochromeIcons,
+                                            sharedRotationDegrees = sharedRotationDegrees,
                                             haptics = haptics,
                                             icon = getAppIcon(entry.app.packageName),
                                             itemWidth = itemWidth,
@@ -539,19 +634,27 @@ fun SearchScreen(
                                             wavyActivationProvider = { wavyActivation },
                                             timeSecondsProvider = { timeSeconds },
                                             onTouchWarpChanged = latestOnTouchWarpChanged,
-                                            onTap = { onAppTap(entry.app) },
+                                            onTap = {
+                                                if (isUninstallMode) {
+                                                    onUninstallApp(entry.app)
+                                                } else {
+                                                    onAppTap(entry.app)
+                                                }
+                                            },
                                             onHoldToggleComplete = {
-                                                when (onToggleHomeApp(entry.app)) {
-                                                    HomePinResult.ADDED -> {
-                                                        showFeedback("Added ${entry.app.label}")
-                                                    }
+                                                if (!isUninstallMode) {
+                                                    when (onToggleHomeApp(entry.app)) {
+                                                        HomePinResult.ADDED -> {
+                                                            showFeedback("Added ${entry.app.label}")
+                                                        }
 
-                                                    HomePinResult.REMOVED -> {
-                                                        showFeedback("Removed ${entry.app.label}")
-                                                    }
+                                                        HomePinResult.REMOVED -> {
+                                                            showFeedback("Removed ${entry.app.label}")
+                                                        }
 
-                                                    HomePinResult.FULL -> {
-                                                        showFeedback("Main screen full ($MAX_HOME_APPS max)")
+                                                        HomePinResult.FULL -> {
+                                                            showFeedback("Main screen full ($MAX_HOME_APPS max)")
+                                                        }
                                                     }
                                                 }
                                             }
@@ -579,7 +682,10 @@ private fun SearchAppItem(
     isPinnedToHome: Boolean,
     showPinnedDot: Boolean,
     isSearchOpen: Boolean,
+    searchMode: SearchMode,
+    containerColor: Color,
     monochromeIcons: Boolean,
+    sharedRotationDegrees: Float,
     haptics: HapticFeedbackController,
     icon: ImageBitmap?,
     itemWidth: Dp,
@@ -617,6 +723,15 @@ private fun SearchAppItem(
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnHoldToggleComplete by rememberUpdatedState(onHoldToggleComplete)
+
+    LaunchedEffect(searchMode) {
+        if (searchMode == SearchMode.UNINSTALL && (isHeld || holdProgress > 0f)) {
+            isHeld = false
+            holdProgress = 0f
+            latestHaptics.cancelHold()
+            latestOnTouchWarpChanged(null, 0f)
+        }
+    }
 
     DisposableEffect(app.packageName) {
         onDispose {
@@ -668,9 +783,41 @@ private fun SearchAppItem(
                         alpha = 1f
                     }
                 }
-                .pointerInput(app.packageName, isSearchOpen) {
+                .pointerInput(app.packageName, isSearchOpen, searchMode) {
                     if (!isSearchOpen) return@pointerInput
                     val maxDragPx = viewConfiguration.touchSlop
+
+                    if (searchMode == SearchMode.UNINSTALL) {
+                        // In Uninstall mode, hold-to-add/remove is disabled; tapping directly initiates uninstall.
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            var cancelledByDrag = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val activeChange = event.changes.firstOrNull { it.id == down.id }
+                                if (activeChange == null) {
+                                    cancelledByDrag = true
+                                    break
+                                }
+                                if (!activeChange.pressed) {
+                                    if (activeChange.isConsumed) {
+                                        cancelledByDrag = true
+                                    }
+                                    break
+                                }
+                                val dragDistance = (activeChange.position - down.position).getDistance()
+                                if (activeChange.isConsumed || dragDistance > maxDragPx) {
+                                    cancelledByDrag = true
+                                    break
+                                }
+                            }
+                            if (!cancelledByDrag && latestIsSearchOpen) {
+                                latestOnTap()
+                            }
+                        }
+                        return@pointerInput
+                    }
+
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val downUptimeMs = down.uptimeMillis
@@ -760,10 +907,10 @@ private fun SearchAppItem(
                 }
                 .padding(vertical = SEARCH_ITEM_VERTICAL_PADDING)
                 .semantics {
-                    contentDescription = if (isPinnedToHome) {
-                        "${app.label}, on Main screen, hold to remove"
-                    } else {
-                        "${app.label}, hold to add to Main screen"
+                    contentDescription = when {
+                        searchMode == SearchMode.UNINSTALL -> "${app.label}, tap to uninstall"
+                        isPinnedToHome -> "${app.label}, on Main screen, hold to remove"
+                        else -> "${app.label}, hold to add to Main screen"
                     }
                 }
         ) {
@@ -788,14 +935,17 @@ private fun SearchAppItem(
                     }
             ) {
                 SearchRotatingShapeContent(
+                    packageName = app.packageName,
                     icon = icon,
                     label = app.label,
                     shapeIndex = shapeIndex,
                     shapeSize = shapeSize,
+                    containerColor = containerColor,
                     monochromeIcons = monochromeIcons,
+                    searchMode = searchMode,
                     isHeld = isHeld,
                     holdProgress = holdProgress,
-                    timeSecondsProvider = timeSecondsProvider
+                    sharedRotationDegrees = sharedRotationDegrees
                 )
 
                 if (showPinnedDot) {
@@ -841,26 +991,33 @@ private fun SearchAppItem(
 
 @Composable
 private fun BoxScope.SearchRotatingShapeContent(
+    packageName: String,
     icon: ImageBitmap?,
     label: String,
     shapeIndex: Int,
     shapeSize: Dp,
+    containerColor: Color,
     monochromeIcons: Boolean,
+    searchMode: SearchMode,
     isHeld: Boolean,
     holdProgress: Float,
-    timeSecondsProvider: () -> Float
+    sharedRotationDegrees: Float
 ) {
-    val rotationDeg = computeSearchShapeRotationDegrees(shapeIndex, timeSecondsProvider())
+    val rotationDeg = computeSharedPackageRotationDegrees(
+        packageName = packageName,
+        sharedRotationDegrees = sharedRotationDegrees
+    )
     ExpressiveAppIcon(
         icon = icon,
         label = label,
         shapeIndex = shapeIndex,
         size = shapeSize,
+        containerColor = containerColor,
         iconSize = SEARCH_INNER_ICON_SIZE,
         shapeRotationDegrees = rotationDeg,
         monochrome = monochromeIcons
     )
-    if (isHeld || holdProgress > 0f) {
+    if (searchMode == SearchMode.NORMAL && (isHeld || holdProgress > 0f)) {
         ShapeProgressRing(
             shapeIndex = shapeIndex,
             progress = holdProgress,
@@ -871,10 +1028,11 @@ private fun BoxScope.SearchRotatingShapeContent(
     }
 }
 
-private fun computeSearchShapeRotationDegrees(shapeIndex: Int, elapsedSeconds: Float): Float {
-    val direction = if (shapeIndex % 2 == 0) 1f else -1f
-    val speedDegPerSec = 7.2f + (Math.floorMod(shapeIndex, 4) * 0.85f)
-    val initialPhase = (shapeIndex * 37f) % 360f
-    val raw = initialPhase + elapsedSeconds * direction * speedDegPerSec
-    return ((raw % 360f) + 360f) % 360f
+private fun computeSharedPackageRotationDegrees(
+    packageName: String,
+    sharedRotationDegrees: Float
+): Float {
+    val packagePhaseOffset = Math.floorMod(packageName.hashCode(), 360).toFloat()
+    val raw = (sharedRotationDegrees + packagePhaseOffset) % 360f
+    return if (raw < 0f) raw + 360f else raw
 }

@@ -1,8 +1,11 @@
 package com.madebykozo.driftlauncher.data
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
@@ -21,6 +24,7 @@ import android.provider.MediaStore
 import android.provider.Telephony
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
 import com.madebykozo.driftlauncher.model.AppInfo
 import java.util.Locale
@@ -31,7 +35,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class AppRepository(private val context: Context) {
+class AppRepository(
+    private val context: Context,
+    private val onPackageRemoved: ((String) -> Unit)? = null
+) {
 
     private val appContext: Context = context.applicationContext
     private val launcherApps: LauncherApps? = appContext.getSystemService(LauncherApps::class.java)
@@ -43,11 +50,11 @@ class AppRepository(private val context: Context) {
     private val iconCache = ConcurrentHashMap<String, ImageBitmap>()
     private val isDisposed = AtomicBoolean(false)
     private var callbackRegistered = false
+    private var packageRemovedReceiverRegistered = false
 
     private val launcherAppsCallback = object : LauncherApps.Callback() {
         override fun onPackageRemoved(packageName: String, user: UserHandle) {
-            iconCache.remove(packageName)
-            refreshApps()
+            handlePackageRemoved(packageName)
         }
 
         override fun onPackageAdded(packageName: String, user: UserHandle) {
@@ -79,8 +86,19 @@ class AppRepository(private val context: Context) {
         }
     }
 
+    private val packageRemovedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_PACKAGE_REMOVED) return
+            if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            val removedPackage = intent.data?.schemeSpecificPart?.trim().orEmpty()
+            if (removedPackage.isBlank()) return
+            handlePackageRemoved(removedPackage)
+        }
+    }
+
     init {
         registerLauncherCallback()
+        registerPackageRemovedReceiver()
         refreshApps()
     }
 
@@ -97,6 +115,32 @@ class AppRepository(private val context: Context) {
             runCatching { launcherApps?.unregisterCallback(launcherAppsCallback) }
             callbackRegistered = false
         }
+        if (packageRemovedReceiverRegistered) {
+            runCatching { appContext.unregisterReceiver(packageRemovedReceiver) }
+            packageRemovedReceiverRegistered = false
+        }
+    }
+
+    fun isUninstallable(packageName: String): Boolean {
+        val normalized = packageName.trim()
+        if (normalized.isBlank() || normalized == appContext.packageName) return false
+        val info = getApplicationInfoCompat(normalized) ?: return false
+        return isUninstallableFlags(isSelf = false, applicationFlags = info.flags)
+    }
+
+    fun requestUninstall(packageName: String): Boolean {
+        val normalized = packageName.trim()
+        if (normalized.isBlank() || normalized == appContext.packageName) return false
+        return runCatching {
+            val intent = Intent(
+                Intent.ACTION_DELETE,
+                Uri.fromParts("package", normalized, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
     }
 
     fun getAppIcon(packageName: String): ImageBitmap? {
@@ -225,6 +269,28 @@ class AppRepository(private val context: Context) {
         callbackRegistered = runCatching {
             service.registerCallback(launcherAppsCallback, Handler(Looper.getMainLooper()))
         }.isSuccess
+    }
+
+    private fun registerPackageRemovedReceiver() {
+        val filter = IntentFilter(Intent.ACTION_PACKAGE_REMOVED).apply {
+            addDataScheme("package")
+        }
+        packageRemovedReceiverRegistered = runCatching {
+            ContextCompat.registerReceiver(
+                appContext,
+                packageRemovedReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }.isSuccess
+    }
+
+    private fun handlePackageRemoved(packageName: String) {
+        val normalized = packageName.trim()
+        if (normalized.isBlank()) return
+        iconCache.remove(normalized)
+        refreshApps()
+        runCatching { onPackageRemoved?.invoke(normalized) }
     }
 
     private fun queryLaunchableApps(): List<AppInfo> {
@@ -363,6 +429,20 @@ class AppRepository(private val context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    private fun getApplicationInfoCompat(packageName: String): ApplicationInfo? {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(
+                    packageName,
+                    PackageManager.ApplicationInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(packageName, 0)
+            }
+        }.getOrNull()
+    }
+
     private fun launchViaPackageManager(packageName: String): Boolean {
         return runCatching {
             val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return false
@@ -375,5 +455,13 @@ class AppRepository(private val context: Context) {
     companion object {
         private const val ICON_SIZE_PX = 128
         private const val ANDROID_RESOLVER_PACKAGE = "android"
+
+        internal fun isUninstallableFlags(isSelf: Boolean, applicationFlags: Int): Boolean {
+            if (isSelf) return false
+            val isSystemApp = (applicationFlags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val isUpdatedSystemApp =
+                (applicationFlags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+            return !isSystemApp || isUpdatedSystemApp
+        }
     }
 }
