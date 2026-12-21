@@ -40,7 +40,8 @@ data class LauncherSettings(
     val challengeType: ChallengeType = ChallengeType.RANDOM,
     val savedWidgets: List<SavedWidget> = emptyList(),
     val isFullScreen: Boolean = true,
-    val monochromeIcons: Boolean = false
+    val monochromeIcons: Boolean = false,
+    val cachedImeHeightDp: Int = 300
 )
 
 data class GridAppState(

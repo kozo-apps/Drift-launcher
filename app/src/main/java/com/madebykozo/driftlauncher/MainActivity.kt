@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.madebykozo.driftlauncher.data.AppRepository
 import com.madebykozo.driftlauncher.data.LauncherPreferences
 import com.madebykozo.driftlauncher.data.UsageStatsRepository
+import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.service.LauncherNotificationListener
 import com.madebykozo.driftlauncher.ui.widgets.WidgetHostController
 
@@ -29,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var appRepository: AppRepository
     private lateinit var usageStatsRepository: UsageStatsRepository
     private lateinit var widgetHostController: WidgetHostController
+    private lateinit var hapticFeedbackController: HapticFeedbackController
 
     private var resumeTick by mutableIntStateOf(0)
     private var homePressTick by mutableIntStateOf(0)
@@ -49,6 +51,7 @@ class MainActivity : ComponentActivity() {
         appRepository = AppRepository(applicationContext)
         usageStatsRepository = UsageStatsRepository(applicationContext)
         widgetHostController = WidgetHostController(this)
+        hapticFeedbackController = HapticFeedbackController(applicationContext)
 
         setContent {
             LauncherRoot(
@@ -56,6 +59,7 @@ class MainActivity : ComponentActivity() {
                 appRepository = appRepository,
                 usageStatsRepository = usageStatsRepository,
                 widgetHostController = widgetHostController,
+                haptics = hapticFeedbackController,
                 resumeTick = resumeTick,
                 homePressTick = homePressTick,
                 onOpenUsageAccessSettings = ::openUsageAccessSettings,
@@ -88,6 +92,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        hapticFeedbackController.cancelHold()
         widgetHostController.stopListening()
     }
 

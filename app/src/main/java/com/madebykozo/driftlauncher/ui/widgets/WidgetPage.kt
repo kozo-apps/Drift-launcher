@@ -17,7 +17,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -88,11 +87,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -123,6 +126,9 @@ private val TOP_PILL_CLEARANCE = 68.dp
 private val BOTTOM_MORPH_BAR_CLEARANCE = 128.dp
 private val HORIZONTAL_RESIZE_THRESHOLD = 40.dp
 private val SWAP_HYSTERESIS_DISTANCE = 36.dp
+private val PANEL_CARD_CORNER_RADIUS = 24.dp
+private val PANEL_CARD_SHAPE = RoundedCornerShape(PANEL_CARD_CORNER_RADIUS)
+private val PANEL_CONTENT_PADDING = 8.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -525,6 +531,12 @@ private fun PanelCard(
     val clampedSpan = widget.spanColumns.coerceIn(SPAN_HALF, SPAN_FULL)
     var isHorizontalResizing by remember(widget.appWidgetId) { mutableStateOf(false) }
 
+    LaunchedEffect(isEditMode) {
+        if (!isEditMode) {
+            isHorizontalResizing = false
+        }
+    }
+
     val currentSpan by rememberUpdatedState(clampedSpan)
     val currentOnSpanChanged by rememberUpdatedState(onSpanChanged)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
@@ -532,25 +544,44 @@ private fun PanelCard(
     val currentOnDragFinish by rememberUpdatedState(onDragFinish)
 
     val resizeThresholdPx = with(density) { HORIZONTAL_RESIZE_THRESHOLD.toPx() }
-    val cardBorder = when {
-        isDragging || isHorizontalResizing -> BorderStroke(
-            width = 1.5.dp,
-            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
-        )
-        isEditMode -> BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-        )
-        else -> null
+    val borderStrokeWidth = when {
+        isDragging || isHorizontalResizing -> 1.5.dp
+        isEditMode -> 1.dp
+        else -> 0.dp
+    }
+    val borderColor = when {
+        isDragging || isHorizontalResizing -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        isEditMode -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+        else -> Color.Transparent
     }
 
     Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .drawWithContent {
+                drawContent()
+                if (borderStrokeWidth > 0.dp && borderColor.alpha > 0f) {
+                    val strokeWidthPx = borderStrokeWidth.toPx()
+                    val halfStroke = strokeWidthPx / 2f
+                    val cornerRadiusPx = (PANEL_CARD_CORNER_RADIUS.toPx() - halfStroke)
+                        .coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = Offset(halfStroke, halfStroke),
+                        size = Size(
+                            width = (size.width - strokeWidthPx).coerceAtLeast(0f),
+                            height = (size.height - strokeWidthPx).coerceAtLeast(0f)
+                        ),
+                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                        style = Stroke(width = strokeWidthPx)
+                    )
+                }
+            },
+        shape = PANEL_CARD_SHAPE,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = if (isDragging) 6.dp else 1.dp,
         shadowElevation = if (isDragging) 8.dp else 0.dp,
-        border = cardBorder
+        border = null
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             AnimatedVisibility(
@@ -561,7 +592,7 @@ private fun PanelCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                        .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 0.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     // Row 1: Drag handle, panel label, and tappable Half/Full span badge
@@ -723,19 +754,11 @@ private fun PanelCard(
                     MIN_PANEL_HEIGHT_DP,
                     MAX_PANEL_HEIGHT_DP
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
                     BoxWithConstraints(
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(
-                                start = 8.dp,
-                                top = if (isEditMode) 4.dp else 8.dp,
-                                bottom = 8.dp,
-                                end = if (isEditMode) 2.dp else 8.dp
-                            )
+                            .fillMaxWidth()
+                            .padding(PANEL_CONTENT_PADDING)
                             .clip(RoundedCornerShape(18.dp))
                     ) {
                         val widthDp = maxWidth.value.toInt().coerceAtLeast(80)
@@ -780,7 +803,8 @@ private fun PanelCard(
                             resizeThresholdPx = resizeThresholdPx,
                             onResizingChanged = { isHorizontalResizing = it },
                             getCurrentSpan = { currentSpan },
-                            onSpanChanged = { newSpan -> currentOnSpanChanged(newSpan) }
+                            onSpanChanged = { newSpan -> currentOnSpanChanged(newSpan) },
+                            modifier = Modifier.align(Alignment.CenterEnd)
                         )
                     }
                 }
@@ -797,7 +821,8 @@ private fun HorizontalResizeHandle(
     resizeThresholdPx: Float,
     onResizingChanged: (Boolean) -> Unit,
     getCurrentSpan: () -> Int,
-    onSpanChanged: (Int) -> Unit
+    onSpanChanged: (Int) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var accumulatedDragX by remember(widgetId) { mutableFloatStateOf(0f) }
     var toggledDuringGesture by remember(widgetId) { mutableStateOf(false) }
@@ -806,8 +831,8 @@ private fun HorizontalResizeHandle(
     val latestOnSpanChanged by rememberUpdatedState(onSpanChanged)
 
     Box(
-        modifier = Modifier
-            .width(22.dp)
+        modifier = modifier
+            .width(24.dp)
             .height(heightDp.dp)
             .semantics {
                 contentDescription = "Drag horizontally to resize panel width"
@@ -845,21 +870,37 @@ private fun HorizontalResizeHandle(
                     }
                 )
             },
-        contentAlignment = Alignment.Center
+        contentAlignment = Alignment.CenterEnd
     ) {
         Box(
             modifier = Modifier
-                .width(if (isResizing) 5.dp else 4.dp)
-                .height(36.dp)
+                .padding(end = 2.dp)
+                .width(if (isResizing) 12.dp else 10.dp)
+                .height(44.dp)
                 .clip(CircleShape)
                 .background(
                     if (isResizing) {
-                        MaterialTheme.colorScheme.primary
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
                     } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.78f)
                     }
-                )
-        )
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(if (isResizing) 4.dp else 3.dp)
+                    .height(26.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isResizing) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                        }
+                    )
+            )
+        }
     }
 }
 
@@ -1156,14 +1197,7 @@ private fun applyWidgetSize(
                 listOf(SizeF(safeWidth.toFloat(), safeHeight.toFloat()))
             )
         } else {
-            @Suppress("DEPRECATION")
-            hostView.updateAppWidgetSize(
-                options,
-                safeWidth,
-                safeHeight,
-                safeWidth,
-                safeHeight
-            )
+            hostView.updateAppWidgetOptions(options)
         }
     } catch (_: Exception) {
         // Guard against IPC errors from unresponsive panel providers.

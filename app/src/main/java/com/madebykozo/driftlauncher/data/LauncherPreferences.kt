@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -54,7 +55,9 @@ class LauncherPreferences(private val context: Context) {
                 challengeType = parseChallengeType(prefs[KEY_CHALLENGE_TYPE]),
                 savedWidgets = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS]),
                 isFullScreen = prefs[KEY_IS_FULL_SCREEN] ?: DEFAULT_IS_FULL_SCREEN,
-                monochromeIcons = prefs[KEY_MONOCHROME_ICONS] ?: DEFAULT_MONOCHROME_ICONS
+                monochromeIcons = prefs[KEY_MONOCHROME_ICONS] ?: DEFAULT_MONOCHROME_ICONS,
+                cachedImeHeightDp = (prefs[KEY_CACHED_IME_HEIGHT_DP] ?: DEFAULT_CACHED_IME_HEIGHT_DP)
+                    .coerceIn(MIN_CACHED_IME_HEIGHT_DP, MAX_CACHED_IME_HEIGHT_DP)
             )
         }
 
@@ -193,6 +196,13 @@ class LauncherPreferences(private val context: Context) {
     suspend fun setMonochromeIcons(enabled: Boolean) {
         dataStore.edit { prefs ->
             prefs[KEY_MONOCHROME_ICONS] = enabled
+        }
+    }
+
+    suspend fun setCachedImeHeightDp(heightDp: Int) {
+        val clamped = heightDp.coerceIn(MIN_CACHED_IME_HEIGHT_DP, MAX_CACHED_IME_HEIGHT_DP)
+        dataStore.edit { prefs ->
+            prefs[KEY_CACHED_IME_HEIGHT_DP] = clamped
         }
     }
 
@@ -364,6 +374,9 @@ class LauncherPreferences(private val context: Context) {
         private const val DEFAULT_AGGRESSIVENESS = 0.5f
         private const val DEFAULT_IS_FULL_SCREEN = true
         private const val DEFAULT_MONOCHROME_ICONS = false
+        private const val DEFAULT_CACHED_IME_HEIGHT_DP = 300
+        private const val MIN_CACHED_IME_HEIGHT_DP = 180
+        private const val MAX_CACHED_IME_HEIGHT_DP = 480
         private const val DEFAULT_WIDGET_HEIGHT_DP = 180
         private const val MIN_WIDGET_HEIGHT_DP = 100
         private const val MAX_WIDGET_HEIGHT_DP = 600
@@ -380,6 +393,7 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_SAVED_WIDGETS = stringPreferencesKey("saved_widgets")
         private val KEY_IS_FULL_SCREEN = booleanPreferencesKey("is_full_screen")
         private val KEY_MONOCHROME_ICONS = booleanPreferencesKey("monochrome_icons")
+        private val KEY_CACHED_IME_HEIGHT_DP = intPreferencesKey("cached_ime_height_dp")
 
         internal fun parseThemeMode(raw: String?): ThemeMode {
             val normalized = raw?.trim()

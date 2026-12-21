@@ -3,6 +3,7 @@ package com.madebykozo.driftlauncher.ui.home
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -59,12 +61,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.madebykozo.driftlauncher.domain.ArenaBounds
 import com.madebykozo.driftlauncher.domain.FloatingPhysicsEngine
+import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.model.AppInfo
 import com.madebykozo.driftlauncher.model.GRID_SPACING_DP
 import com.madebykozo.driftlauncher.model.GridAppState
@@ -100,6 +101,7 @@ private val SEARCH_CIRCLE_WIDTH = 70.dp
 private const val MAX_FLOATING_APPS = 6
 private const val MAX_ESSENTIAL_APPS = 3
 private const val HINT_DURATION_MS = 2000L
+private const val TITLE_REVEAL_DURATION_MS = 1500L
 private const val HOLD_TO_OPEN_MS = 620L
 private const val HOLD_EXPAND_SCALE = 1.18f
 private const val EVADE_WARP_PULSE_MS = 240L
@@ -113,6 +115,8 @@ fun HomeScreen(
     usageMillisByPackage: Map<String, Long>,
     monochromeIcons: Boolean,
     isFullScreen: Boolean,
+    hideFloatingAppsForSearch: Boolean,
+    haptics: HapticFeedbackController,
     navBarState: NavBarDriftState,
     onNavBarMetricsChanged: (containerWidthPx: Float, searchWidthPx: Float, pillWidthPx: Float) -> Unit,
     onNavBarPressChanged: (Boolean) -> Unit,
@@ -124,7 +128,6 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
@@ -139,11 +142,27 @@ fun HomeScreen(
 
     var hintMessage by remember { mutableStateOf<String?>(null) }
     var hintTriggerId by remember { mutableLongStateOf(0L) }
+    var revealedTitlePackage by remember { mutableStateOf<String?>(null) }
+    var revealedTitleGeneration by remember { mutableLongStateOf(0L) }
     var evadePulseJob by remember { mutableStateOf<Job?>(null) }
+
+    val latestAggressiveness by rememberUpdatedState(aggressiveness)
+    val latestUsageMap by rememberUpdatedState(usageMillisByPackage)
+    val latestHaptics by rememberUpdatedState(haptics)
+    val latestOnNavBarMetricsChanged by rememberUpdatedState(onNavBarMetricsChanged)
+    val latestOnNavBarPressChanged by rememberUpdatedState(onNavBarPressChanged)
+    val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
+    val latestOnHomeAppPositionsChanged by rememberUpdatedState(onHomeAppPositionsChanged)
+    val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
 
     fun showHint(message: String) {
         hintMessage = message
         hintTriggerId = System.nanoTime()
+    }
+
+    fun revealAppTitle(packageName: String) {
+        revealedTitlePackage = packageName
+        revealedTitleGeneration++
     }
 
     LaunchedEffect(hintTriggerId) {
@@ -153,13 +172,21 @@ fun HomeScreen(
         }
     }
 
-    val latestAggressiveness by rememberUpdatedState(aggressiveness)
-    val latestUsageMap by rememberUpdatedState(usageMillisByPackage)
-    val latestOnNavBarMetricsChanged by rememberUpdatedState(onNavBarMetricsChanged)
-    val latestOnNavBarPressChanged by rememberUpdatedState(onNavBarPressChanged)
-    val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
-    val latestOnHomeAppPositionsChanged by rememberUpdatedState(onHomeAppPositionsChanged)
-    val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
+    LaunchedEffect(revealedTitlePackage, revealedTitleGeneration) {
+        if (revealedTitlePackage != null) {
+            delay(TITLE_REVEAL_DURATION_MS)
+            revealedTitlePackage = null
+        }
+    }
+
+    LaunchedEffect(hideFloatingAppsForSearch) {
+        if (hideFloatingAppsForSearch) {
+            revealedTitlePackage = null
+            hintMessage = null
+            evadePulseJob?.cancel()
+            evadePulseJob = null
+        }
+    }
 
     fun reportPositionsIfChanged(states: Map<String, GridAppState>, iconHalfPx: Float) {
         val next = LinkedHashMap<String, Offset>(states.size)
@@ -202,6 +229,7 @@ fun HomeScreen(
         onDispose {
             evadePulseJob?.cancel()
             evadePulseJob = null
+            latestHaptics.cancelHold()
             latestOnTouchWarpChanged(null, 0f)
             latestOnNavBarPressChanged(false)
         }
@@ -272,8 +300,9 @@ fun HomeScreen(
             }
         }
 
-        LaunchedEffect(appPackages.isNotEmpty()) {
-            if (appPackages.isEmpty()) return@LaunchedEffect
+        // Pause physics stepping while Search owns the floating apps so reported coordinates stay locked.
+        LaunchedEffect(appPackages.isNotEmpty(), hideFloatingAppsForSearch) {
+            if (appPackages.isEmpty() || hideFloatingAppsForSearch) return@LaunchedEffect
             var lastFrameNanos = 0L
             while (isActive) {
                 withFrameNanos { frameNanos ->
@@ -306,7 +335,8 @@ fun HomeScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(hideFloatingAppsForSearch) {
+                    if (hideFloatingAppsForSearch) return@pointerInput
                     detectTapGestures(
                         onPress = { downOffset ->
                             updateTouchWarp(downOffset, 0.3f)
@@ -318,93 +348,99 @@ fun HomeScreen(
                         },
                         onLongPress = {
                             updateTouchWarp(null, 0f)
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            latestHaptics.onHoldComplete()
                             latestOnOpenSettings()
                         }
                     )
                 }
         )
 
-        if (visibleHomeApps.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 40.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "Tap Search and hold an app to float it here",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                    textAlign = TextAlign.Center
-                )
-            }
-        } else {
-            visibleHomeApps.forEachIndexed { index, app ->
-                key(app.packageName) {
-                    FloatingAppNode(
-                        app = app,
-                        shapeIndex = index,
-                        icon = getAppIcon(app.packageName),
-                        monochromeIcons = monochromeIcons,
-                        iconSizePx = iconSizePx,
-                        ringPaddingPx = ringPaddingPx,
-                        stateProvider = { statesByPackage[app.packageName] },
-                        elapsedSecondsProvider = { rotationElapsedSeconds },
-                        onPointerTouch = { pointerX, pointerY, nowMs ->
-                            val usageMs = latestUsageMap[app.packageName] ?: 0L
-                            val evaded = physicsEngine.onPointerTouch(
-                                packageName = app.packageName,
-                                pointerX = pointerX,
-                                pointerY = pointerY,
-                                bounds = latestBounds,
-                                aggressiveness = latestAggressiveness,
-                                usageMillis = usageMs,
-                                nowMs = nowMs
-                            )
-                            if (evaded) {
-                                val updated = physicsEngine.step(
-                                    dtSeconds = 0f,
+        if (!hideFloatingAppsForSearch) {
+            if (visibleHomeApps.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 40.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Tap Search and hold an app to float it here",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                visibleHomeApps.forEachIndexed { index, app ->
+                    key(app.packageName) {
+                        FloatingAppNode(
+                            app = app,
+                            shapeIndex = index,
+                            icon = getAppIcon(app.packageName),
+                            monochromeIcons = monochromeIcons,
+                            isTitleVisible = revealedTitlePackage == app.packageName,
+                            haptics = haptics,
+                            iconSizePx = iconSizePx,
+                            ringPaddingPx = ringPaddingPx,
+                            stateProvider = { statesByPackage[app.packageName] },
+                            elapsedSecondsProvider = { rotationElapsedSeconds },
+                            onPointerTouch = { pointerX, pointerY, nowMs ->
+                                val usageMs = latestUsageMap[app.packageName] ?: 0L
+                                val evaded = physicsEngine.onPointerTouch(
+                                    packageName = app.packageName,
+                                    pointerX = pointerX,
+                                    pointerY = pointerY,
                                     bounds = latestBounds,
                                     aggressiveness = latestAggressiveness,
-                                    usageMillisByPackage = latestUsageMap,
+                                    usageMillis = usageMs,
+                                    nowMs = nowMs
+                                )
+                                if (evaded) {
+                                    val updated = physicsEngine.step(
+                                        dtSeconds = 0f,
+                                        bounds = latestBounds,
+                                        aggressiveness = latestAggressiveness,
+                                        usageMillisByPackage = latestUsageMap,
+                                        nowMs = nowMs
+                                    )
+                                    val nextMap = updated.associateBy { it.packageName }
+                                    statesByPackage = nextMap
+                                    reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
+                                }
+                                evaded
+                            },
+                            onSetHeld = { held, nowMs ->
+                                val updated = physicsEngine.setHeld(
+                                    packageName = app.packageName,
+                                    held = held,
                                     nowMs = nowMs
                                 )
                                 val nextMap = updated.associateBy { it.packageName }
                                 statesByPackage = nextMap
                                 reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
+                            },
+                            onTouchWarpChanged = ::updateTouchWarp,
+                            onEvaded = { pointerGlobalOffset ->
+                                pulseEvadeWarp(pointerGlobalOffset)
+                                showHint("${app.label} drifted away")
+                            },
+                            onTapBlocked = {
+                                revealAppTitle(app.packageName)
+                                showHint("Hold to open ${app.label}")
+                            },
+                            onHoldLaunch = {
+                                revealedTitlePackage = null
+                                onLaunchFloatingApp(app)
                             }
-                            evaded
-                        },
-                        onSetHeld = { held, nowMs ->
-                            val updated = physicsEngine.setHeld(
-                                packageName = app.packageName,
-                                held = held,
-                                nowMs = nowMs
-                            )
-                            val nextMap = updated.associateBy { it.packageName }
-                            statesByPackage = nextMap
-                            reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
-                        },
-                        onTouchWarpChanged = ::updateTouchWarp,
-                        onEvaded = { pointerGlobalOffset ->
-                            pulseEvadeWarp(pointerGlobalOffset)
-                            showHint("${app.label} drifted away")
-                        },
-                        onTapBlocked = {
-                            showHint("Hold to open ${app.label}")
-                        },
-                        onHoldLaunch = {
-                            onLaunchFloatingApp(app)
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
 
         // Calm transient hint pill positioned cleanly below TopLeftMorphPill when Full Screen is active
         AnimatedVisibility(
-            visible = hintMessage != null,
+            visible = hintMessage != null && !hideFloatingAppsForSearch,
             enter = fadeIn(tween(260)) + slideInVertically(tween(300)) { -it / 2 },
             exit = fadeOut(tween(240)) + slideOutVertically(tween(260)) { -it / 2 },
             modifier = Modifier
@@ -471,6 +507,8 @@ private fun FloatingAppNode(
     shapeIndex: Int,
     icon: ImageBitmap?,
     monochromeIcons: Boolean,
+    isTitleVisible: Boolean,
+    haptics: HapticFeedbackController,
     iconSizePx: Float,
     ringPaddingPx: Float,
     stateProvider: () -> GridAppState?,
@@ -483,7 +521,6 @@ private fun FloatingAppNode(
     onHoldLaunch: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val shakeOffsetPx = remember { Animatable(0f) }
     val shakeAmplitudePx = with(density) { 6.dp.toPx() }
@@ -498,7 +535,17 @@ private fun FloatingAppNode(
         label = "floating_hold_scale"
     )
 
+    val titleAlpha by animateFloatAsState(
+        targetValue = if (isTitleVisible) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = if (isTitleVisible) 180 else 320,
+            easing = FastOutSlowInEasing
+        ),
+        label = "floating_title_alpha"
+    )
+
     val latestStateProvider by rememberUpdatedState(stateProvider)
+    val latestHaptics by rememberUpdatedState(haptics)
     val latestOnPointerTouch by rememberUpdatedState(onPointerTouch)
     val latestOnSetHeld by rememberUpdatedState(onSetHeld)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
@@ -538,6 +585,7 @@ private fun FloatingAppNode(
             if (isHeld || holdProgress > 0f) {
                 isHeld = false
                 holdProgress = 0f
+                latestHaptics.cancelHold()
                 latestOnSetHeld(false, SystemClock.uptimeMillis())
                 latestOnTouchWarpChanged(null, 0f)
             }
@@ -557,107 +605,112 @@ private fun FloatingAppNode(
                 translationY = baseY - ringPaddingPx
                 alpha = if (state == null) 0f else 1f
             }
-            .pointerInput(app.packageName) {
-                val maxDragPx = viewConfiguration.touchSlop * 2f
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val downState = latestStateProvider() ?: return@awaitEachGesture
-                    val baseX = downState.currentX
-                    val baseY = downState.currentY
-                    val pointerGlobalX = baseX - ringPaddingPx + down.position.x
-                    val pointerGlobalY = baseY - ringPaddingPx + down.position.y
-                    val pointerGlobalOffset = Offset(pointerGlobalX, pointerGlobalY)
-                    val iconCenterOffset = Offset(
-                        x = baseX + iconSizePx / 2f,
-                        y = baseY + iconSizePx / 2f
-                    )
-
-                    val nowMs = SystemClock.uptimeMillis()
-                    val evaded = latestOnPointerTouch(pointerGlobalX, pointerGlobalY, nowMs)
-                    if (evaded) {
-                        down.consume()
-                        latestOnEvaded(pointerGlobalOffset)
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.changes.none { it.pressed }) break
-                        }
-                        return@awaitEachGesture
-                    }
-
-                    // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
-                    latestOnSetHeld(true, nowMs)
-                    isHeld = true
-                    holdProgress = 0f
-                    latestOnTouchWarpChanged(iconCenterOffset, 0.35f)
-
-                    var completed = false
-                    var releasedOrCancelled = false
-                    var cancelledByDrag = false
-
-                    val rampJob = scope.launch {
-                        val startNanos = withFrameNanos { it }
-                        val durationNanos = HOLD_TO_OPEN_MS * 1_000_000L
-                        while (isActive && !releasedOrCancelled) {
-                            val progress = withFrameNanos { frameNanos ->
-                                ((frameNanos - startNanos).toFloat() / durationNanos.toFloat())
-                                    .coerceIn(0f, 1f)
-                            }
-                            if (releasedOrCancelled) break
-                            holdProgress = progress
-                            latestOnTouchWarpChanged(
-                                iconCenterOffset,
-                                0.35f + 0.65f * progress
-                            )
-                            if (progress >= 1f) {
-                                completed = true
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                latestOnTouchWarpChanged(null, 0f)
-                                isHeld = false
-                                holdProgress = 0f
-                                latestOnSetHeld(false, SystemClock.uptimeMillis())
-                                latestOnHoldLaunch()
-                                break
-                            }
-                        }
-                    }
-
-                    try {
-                        while (!completed) {
-                            val event = awaitPointerEvent()
-                            val activeChange = event.changes.firstOrNull { it.id == down.id }
-                            if (activeChange == null || !activeChange.pressed) {
-                                break
-                            }
-                            val dragDistance = (activeChange.position - down.position).getDistance()
-                            if (activeChange.isConsumed || dragDistance > maxDragPx) {
-                                cancelledByDrag = true
-                                break
-                            }
-                        }
-                    } finally {
-                        releasedOrCancelled = true
-                        rampJob.cancel()
-                        if (!completed) {
-                            isHeld = false
-                            holdProgress = 0f
-                            latestOnTouchWarpChanged(null, 0f)
-                            latestOnSetHeld(false, SystemClock.uptimeMillis())
-                            if (!cancelledByDrag) {
-                                triggerShake()
-                                latestOnTapBlocked()
-                            }
-                        }
-                    }
-                }
-            }
-            .semantics {
-                contentDescription = "${app.label}, hold to open"
-            }
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(FLOATING_ITEM_WIDTH)
+                .pointerInput(app.packageName) {
+                    val maxDragPx = viewConfiguration.touchSlop * 2f
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downState = latestStateProvider() ?: return@awaitEachGesture
+                        val baseX = downState.currentX
+                        val baseY = downState.currentY
+                        val pointerGlobalX = baseX - ringPaddingPx + down.position.x
+                        val pointerGlobalY = baseY - ringPaddingPx + down.position.y
+                        val pointerGlobalOffset = Offset(pointerGlobalX, pointerGlobalY)
+                        val iconCenterOffset = Offset(
+                            x = baseX + iconSizePx / 2f,
+                            y = baseY + iconSizePx / 2f
+                        )
+
+                        val nowMs = SystemClock.uptimeMillis()
+                        val evaded = latestOnPointerTouch(pointerGlobalX, pointerGlobalY, nowMs)
+                        if (evaded) {
+                            latestHaptics.cancelHold()
+                            down.consume()
+                            latestOnEvaded(pointerGlobalOffset)
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.changes.none { it.pressed }) break
+                            }
+                            return@awaitEachGesture
+                        }
+
+                        // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
+                        latestOnSetHeld(true, nowMs)
+                        isHeld = true
+                        holdProgress = 0f
+                        latestOnTouchWarpChanged(iconCenterOffset, 0.35f)
+
+                        var completed = false
+                        var releasedOrCancelled = false
+                        var cancelledByDrag = false
+
+                        val rampJob = scope.launch {
+                            val startNanos = withFrameNanos { it }
+                            val durationNanos = HOLD_TO_OPEN_MS * 1_000_000L
+                            while (isActive && !releasedOrCancelled) {
+                                val progress = withFrameNanos { frameNanos ->
+                                    ((frameNanos - startNanos).toFloat() / durationNanos.toFloat())
+                                        .coerceIn(0f, 1f)
+                                }
+                                if (releasedOrCancelled) break
+                                holdProgress = progress
+                                latestOnTouchWarpChanged(
+                                    iconCenterOffset,
+                                    0.35f + 0.65f * progress
+                                )
+                                if (progress >= 1f) {
+                                    completed = true
+                                    latestHaptics.onHoldComplete()
+                                    latestOnTouchWarpChanged(null, 0f)
+                                    isHeld = false
+                                    holdProgress = 0f
+                                    latestOnSetHeld(false, SystemClock.uptimeMillis())
+                                    latestOnHoldLaunch()
+                                    break
+                                } else {
+                                    latestHaptics.onHoldProgress(progress)
+                                }
+                            }
+                        }
+
+                        try {
+                            while (!completed) {
+                                val event = awaitPointerEvent()
+                                val activeChange = event.changes.firstOrNull { it.id == down.id }
+                                if (activeChange == null || !activeChange.pressed) {
+                                    break
+                                }
+                                val dragDistance = (activeChange.position - down.position).getDistance()
+                                if (activeChange.isConsumed || dragDistance > maxDragPx) {
+                                    cancelledByDrag = true
+                                    break
+                                }
+                            }
+                        } finally {
+                            releasedOrCancelled = true
+                            rampJob.cancel()
+                            if (!completed) {
+                                isHeld = false
+                                holdProgress = 0f
+                                latestHaptics.cancelHold()
+                                latestOnTouchWarpChanged(null, 0f)
+                                latestOnSetHeld(false, SystemClock.uptimeMillis())
+                                if (!cancelledByDrag) {
+                                    latestHaptics.tapWithCooldown()
+                                    triggerShake()
+                                    latestOnTapBlocked()
+                                }
+                            }
+                        }
+                    }
+                }
+                .semantics {
+                    contentDescription = "${app.label}, hold to open"
+                }
                 .graphicsLayer {
                     scaleX = holdScale
                     scaleY = holdScale
@@ -674,15 +727,20 @@ private fun FloatingAppNode(
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = app.label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
+        if (titleAlpha > 0.001f) {
+            Text(
+                text = app.label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { alpha = titleAlpha }
+            )
+        }
     }
 }
 

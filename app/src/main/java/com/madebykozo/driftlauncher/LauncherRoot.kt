@@ -46,6 +46,7 @@ import com.madebykozo.driftlauncher.data.UsageStatsRepository
 import com.madebykozo.driftlauncher.domain.ChallengeGenerator
 import com.madebykozo.driftlauncher.domain.NavBarBounds
 import com.madebykozo.driftlauncher.domain.NavBarDriftController
+import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.model.AppInfo
 import com.madebykozo.driftlauncher.model.ChallengeQuestion
 import com.madebykozo.driftlauncher.model.HomePinResult
@@ -87,6 +88,7 @@ fun LauncherRoot(
     appRepository: AppRepository,
     usageStatsRepository: UsageStatsRepository,
     widgetHostController: WidgetHostController,
+    haptics: HapticFeedbackController,
     resumeTick: Int,
     homePressTick: Int,
     onOpenUsageAccessSettings: () -> Unit,
@@ -175,7 +177,9 @@ fun LauncherRoot(
     val density = LocalDensity.current
     val pagerState = rememberPagerState(initialPage = PAGE_HOME, pageCount = { 2 })
 
+    // Search open/close handoff: SearchScreen stays mounted during its close glide back to Home coordinates.
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
+    var isSearchOverlayMounted by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchRiseSettled by remember { mutableStateOf(false) }
     var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -183,11 +187,31 @@ fun LauncherRoot(
     var showWidgetPicker by rememberSaveable { mutableStateOf(false) }
     var pendingChallenge by remember { mutableStateOf<PendingChallenge?>(null) }
 
-    // Shared Home app centers reported by HomeScreen for smooth Search opening glide.
+    // Shared Home app centers reported by HomeScreen for smooth Search open/close glides.
     var homeAppPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
 
+    fun openSearch() {
+        isSearchRiseSettled = false
+        isSearchOverlayMounted = true
+        isSearchOpen = true
+    }
+
+    fun closeSearchSmoothly() {
+        isSearchOpen = false
+        isSearchRiseSettled = false
+    }
+
+    fun closeSearchImmediately() {
+        isSearchOpen = false
+        isSearchOverlayMounted = false
+        isSearchRiseSettled = false
+        searchQuery = ""
+    }
+
     LaunchedEffect(isSearchOpen) {
-        if (!isSearchOpen) {
+        if (isSearchOpen) {
+            isSearchOverlayMounted = true
+        } else {
             isSearchRiseSettled = false
         }
     }
@@ -237,6 +261,7 @@ fun LauncherRoot(
     val isNavDriftPaused = isPillPressed ||
         isSearchBarPressed ||
         isSearchOpen ||
+        isSearchOverlayMounted ||
         isSettingsOpen ||
         showWidgetPicker ||
         pendingChallenge != null ||
@@ -261,13 +286,12 @@ fun LauncherRoot(
 
     LaunchedEffect(homePressTick) {
         if (homePressTick > 0) {
+            haptics.cancelHold()
             pendingChallenge = null
             showWidgetPicker = false
             isPanelEditMode = false
             isSettingsOpen = false
-            isSearchOpen = false
-            isSearchRiseSettled = false
-            searchQuery = ""
+            closeSearchImmediately()
             touchWarpPosition = null
             touchWarpIntensity = 0f
             if (pagerState.currentPage != PAGE_HOME) {
@@ -314,9 +338,7 @@ fun LauncherRoot(
             val question = ChallengeGenerator.generate(settings.challengeType)
             pendingChallenge = PendingChallenge(app = app, question = question)
         } else {
-            isSearchOpen = false
-            isSearchRiseSettled = false
-            searchQuery = ""
+            closeSearchImmediately()
             appRepository.launchApp(app)
         }
     }
@@ -327,10 +349,9 @@ fun LauncherRoot(
             pendingChallenge != null -> pendingChallenge = null
             showWidgetPicker -> showWidgetPicker = false
             isSettingsOpen -> isSettingsOpen = false
-            isSearchOpen -> {
-                isSearchOpen = false
-                isSearchRiseSettled = false
-                searchQuery = ""
+            isSearchOpen -> closeSearchSmoothly()
+            isSearchOverlayMounted -> {
+                // Smooth close animation already in progress.
             }
             isPanelEditMode -> isPanelEditMode = false
             pagerState.currentPage != PAGE_HOME -> {
@@ -368,6 +389,8 @@ fun LauncherRoot(
             else -> TopPillMode.HIDDEN
         }
 
+        val hideFloatingAppsForSearch = (isSearchOpen || isSearchOverlayMounted) && !isSettingsOpen
+
         Box(modifier = Modifier.fillMaxSize()) {
             // Shared full-screen sparse dim dot-grid + wandering line background.
             DotGridBackground(
@@ -379,7 +402,11 @@ fun LauncherRoot(
 
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = !isSearchOpen && !isSettingsOpen && !showWidgetPicker && !isPanelEditMode,
+                userScrollEnabled = !isSearchOpen &&
+                    !isSearchOverlayMounted &&
+                    !isSettingsOpen &&
+                    !showWidgetPicker &&
+                    !isPanelEditMode,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 when (page) {
@@ -414,6 +441,8 @@ fun LauncherRoot(
                         usageMillisByPackage = usageMillisByPackage,
                         monochromeIcons = settings.monochromeIcons,
                         isFullScreen = settings.isFullScreen,
+                        hideFloatingAppsForSearch = hideFloatingAppsForSearch,
+                        haptics = haptics,
                         navBarState = navBarState,
                         onNavBarMetricsChanged = { containerWidthPx, searchWidthPx, pillWidthPx ->
                             if (containerWidthPx > 0f && searchWidthPx > 0f && pillWidthPx > 0f) {
@@ -446,19 +475,18 @@ fun LauncherRoot(
                 }
             }
 
-            AnimatedVisibility(
-                visible = isSearchOpen && !isSettingsOpen,
-                enter = fadeIn(tween(durationMillis = 360, easing = FastOutSlowInEasing)),
-                exit = fadeOut(tween(durationMillis = 280, easing = FastOutSlowInEasing)),
-                modifier = Modifier.fillMaxSize()
-            ) {
+            // Mounted across open AND close glides so HomeScreen reveals its icons only once Search settles back.
+            if (isSearchOverlayMounted && !isSettingsOpen) {
                 SearchScreen(
+                    isSearchOpen = isSearchOpen,
                     allApps = allApps,
                     homePackages = settings.homePackages,
                     homeAppPositions = homeAppPositions,
                     searchQuery = searchQuery,
+                    cachedImeHeightDp = settings.cachedImeHeightDp,
                     monochromeIcons = settings.monochromeIcons,
                     isSearchRiseSettled = isSearchRiseSettled,
+                    haptics = haptics,
                     getAppIcon = appRepository::getAppIcon,
                     onAppTap = ::launchWithFriction,
                     onToggleHomeApp = { app ->
@@ -479,6 +507,12 @@ fun LauncherRoot(
                     onTouchWarpChanged = { position, intensity ->
                         touchWarpPosition = position
                         touchWarpIntensity = intensity
+                    },
+                    onCloseTransitionFinished = {
+                        if (!isSearchOpen) {
+                            isSearchOverlayMounted = false
+                            searchQuery = ""
+                        }
                     },
                     modifier = Modifier.fillMaxSize()
                 )
@@ -508,22 +542,23 @@ fun LauncherRoot(
                     hasWidgets = hasWidgets,
                     isSearchOpen = isSearchOpen,
                     searchQuery = searchQuery,
+                    cachedImeHeightDp = settings.cachedImeHeightDp,
+                    haptics = haptics,
                     onSearchQueryChange = { searchQuery = it },
-                    onSearchIconClick = {
-                        isSearchRiseSettled = false
-                        isSearchOpen = true
-                    },
+                    onSearchIconClick = ::openSearch,
                     onAddWidgetClick = { showWidgetPicker = true },
                     onClearOrCloseSearch = {
                         if (searchQuery.isNotEmpty()) {
                             searchQuery = ""
                         } else {
-                            isSearchOpen = false
-                            isSearchRiseSettled = false
+                            closeSearchSmoothly()
                         }
                     },
                     onPressStateChanged = { pressed -> isSearchBarPressed = pressed },
                     onSearchRiseFinished = { isSearchRiseSettled = true },
+                    onImeHeightMeasured = { measuredDp ->
+                        scope.launch { preferences.setCachedImeHeightDp(measuredDp) }
+                    },
                     isLightTheme = !darkTheme,
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
@@ -603,9 +638,7 @@ fun LauncherRoot(
                     onSuccess = {
                         val target = active.app
                         pendingChallenge = null
-                        isSearchOpen = false
-                        isSearchRiseSettled = false
-                        searchQuery = ""
+                        closeSearchImmediately()
                         appRepository.launchApp(target)
                     }
                 )
