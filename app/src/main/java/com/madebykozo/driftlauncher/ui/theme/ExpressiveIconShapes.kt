@@ -15,8 +15,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -26,13 +29,17 @@ import androidx.graphics.shapes.RoundedPolygon
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ExpressiveIconPolygons: List<RoundedPolygon> = listOf(
     MaterialShapes.Circle,
-    MaterialShapes.Cookie9Sided,
     MaterialShapes.Clover4Leaf,
-    MaterialShapes.SoftBurst,
+    MaterialShapes.Cookie9Sided,
+    MaterialShapes.Flower,
+    MaterialShapes.Puffy,
     MaterialShapes.Pill,
-    MaterialShapes.Slanted,
-    MaterialShapes.Gem,
-    MaterialShapes.Cookie6Sided
+    MaterialShapes.Cookie6Sided,
+    MaterialShapes.Oval
+)
+
+val MonochromeColorFilter: ColorFilter = ColorFilter.colorMatrix(
+    ColorMatrix().apply { setToSaturation(0f) }
 )
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
@@ -54,23 +61,37 @@ fun ExpressiveAppIcon(
     shapeIndex: Int,
     size: Dp,
     modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    iconSize: Dp? = null,
+    shapeRotationDegrees: Float = 0f,
+    monochrome: Boolean = false
 ) {
     val shape = rememberExpressiveIconShape(shapeIndex)
 
     Box(
-        modifier = modifier
-            .size(size)
-            .clip(shape)
-            .background(containerColor),
+        modifier = modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { rotationZ = shapeRotationDegrees }
+                .clip(shape)
+                .background(containerColor)
+        )
+
         if (icon != null) {
+            val imageModifier = if (iconSize != null) {
+                Modifier.size(iconSize)
+            } else {
+                Modifier.fillMaxSize(0.56f)
+            }
             Image(
                 bitmap = icon,
                 contentDescription = label,
-                modifier = Modifier.fillMaxSize(0.68f),
-                contentScale = ContentScale.Fit
+                modifier = imageModifier,
+                contentScale = ContentScale.Fit,
+                colorFilter = if (monochrome) MonochromeColorFilter else null
             )
         } else {
             val monogram = label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"

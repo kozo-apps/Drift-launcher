@@ -11,6 +11,7 @@ object SearchWavyMotion {
     const val MAX_RADIUS_DP = 6f
 
     private const val TWO_PI = PI * 2.0
+    private const val SPEED_SCALE = 0.28
 
     fun computeOffset(
         index: Int,
@@ -32,8 +33,8 @@ object SearchWavyMotion {
 
         val phaseX = u1 * TWO_PI
         val phaseY = u2 * TWO_PI + 1.15
-        val omegaX = 1.30 + u3 * 0.75
-        val omegaY = 1.10 + u4 * 0.80
+        val omegaX = (1.30 + u3 * 0.75) * SPEED_SCALE
+        val omegaY = (1.10 + u4 * 0.80) * SPEED_SCALE
 
         val t = timeSeconds.toDouble()
         val rawX = 0.72 * sin(omegaX * t + phaseX) + 0.28 * cos(omegaY * 0.63 * t + phaseY)

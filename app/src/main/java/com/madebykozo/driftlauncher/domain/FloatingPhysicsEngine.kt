@@ -270,12 +270,9 @@ class FloatingPhysicsEngine(
         return minDwell..max(minDwell, maxDwell)
     }
 
-    fun computeTransitionDurationMs(aggressiveness: Float, usageMillis: Long): Long {
-        val intensity = computeIntensity(aggressiveness, usageMillis)
-        return (MAX_TRANSITION_DURATION_MS - intensity * (MAX_TRANSITION_DURATION_MS - MIN_TRANSITION_DURATION_MS))
-            .roundToLong()
-            .coerceIn(MIN_TRANSITION_DURATION_MS, MAX_TRANSITION_DURATION_MS)
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun computeTransitionDurationMs(aggressiveness: Float, usageMillis: Long): Long =
+        CALM_TRANSITION_DURATION_MS
 
     fun computeMaxHopCells(aggressiveness: Float, usageMillis: Long): Int {
         val intensity = computeIntensity(aggressiveness, usageMillis)
@@ -288,6 +285,17 @@ class FloatingPhysicsEngine(
         val agg = aggressiveness.coerceIn(0f, 1f)
         val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
         return usageMinutes * agg >= EVADE_SCORE_THRESHOLD
+    }
+
+    fun computeEvadeProbability(aggressiveness: Float, usageMillis: Long): Float {
+        val agg = aggressiveness.coerceIn(0f, 1f)
+        val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
+        val score = usageMinutes * agg
+        if (score < EVADE_SCORE_THRESHOLD) return 0f
+        val excess = ((score - EVADE_SCORE_THRESHOLD) / EVADE_PROBABILITY_SATURATION_DELTA)
+            .coerceIn(0f, 1f)
+        return (MIN_EVADE_PROBABILITY + excess * (1f - MIN_EVADE_PROBABILITY))
+            .coerceIn(0f, 1f)
     }
 
     fun step(
@@ -431,6 +439,12 @@ class FloatingPhysicsEngine(
         }
 
         if (effectiveEvadeCount >= MAX_CONSECUTIVE_EVADES) {
+            body.shakeTrigger = nowMs
+            return false
+        }
+
+        val evadeProbability = computeEvadeProbability(agg, usageMillis)
+        if (evadeProbability < 1f && random.nextFloat() >= evadeProbability) {
             body.shakeTrigger = nowMs
             return false
         }
@@ -689,10 +703,11 @@ class FloatingPhysicsEngine(
 
         // Prefer path-clear candidates that move farther from the pointer and farther than a normal hop.
         val clearCandidates = candidates.filter { it.pathClear }
-        val pool = if (clearCandidates.any { it.pointerDist > curPointerDist + bounds.iconSizePx * 0.5f }) {
-            clearCandidates
-        } else {
-            candidates
+        val pool = when {
+            clearCandidates.any { it.pointerDist > curPointerDist + bounds.iconSizePx * 0.5f } ->
+                clearCandidates
+            clearCandidates.isNotEmpty() -> clearCandidates
+            else -> candidates
         }
 
         val maxPointerDist = pool.maxOf { it.pointerDist }
@@ -849,8 +864,8 @@ class FloatingPhysicsEngine(
         bounds.iconSizePx.coerceAtLeast(0f) * MIN_SEPARATION_MULTIPLIER
 
     private fun smoothStep(t: Float): Float {
-        val clamped = t.coerceIn(0f, 1f)
-        return clamped * clamped * (3f - 2f * clamped)
+        val c = t.coerceIn(0f, 1f)
+        return c * c * c * (c * (c * 6f - 15f) + 10f)
     }
 
     private class GridAppBody(
@@ -867,7 +882,7 @@ class FloatingPhysicsEngine(
         var isHeld: Boolean = false,
         var interruptedMidHop: Boolean = false,
         var transitionStartMs: Long = 0L,
-        var transitionDurationMs: Long = MAX_TRANSITION_DURATION_MS,
+        var transitionDurationMs: Long = CALM_TRANSITION_DURATION_MS,
         var nextMoveAtMs: Long = 0L,
         var dwellScheduled: Boolean = false,
         var dwellAnchorMs: Long = 0L,
@@ -894,31 +909,32 @@ class FloatingPhysicsEngine(
         const val MAX_FLOATING_APPS = 6
         const val MAX_CONSECUTIVE_EVADES = 3
         const val EVADE_WINDOW_MS = 12_000L
-        const val EVADE_COOLDOWN_MS = 600L
-        const val EVADE_TRANSITION_DURATION_MS = 160L
+        const val EVADE_COOLDOWN_MS = 1_000L
+        const val EVADE_TRANSITION_DURATION_MS = 650L
         const val EVADE_SCORE_THRESHOLD = 10f
-        const val MIN_SEPARATION_MULTIPLIER = 1.15f
+        const val MIN_SEPARATION_MULTIPLIER = 1.12f
+        const val CALM_TRANSITION_DURATION_MS = 2_200L
 
         private const val MILLIS_PER_MINUTE = 60_000f
         private const val USAGE_HALF_SATURATION_MINUTES = 30f
         private const val AGGRESSIVENESS_WEIGHT = 0.55f
         private const val USAGE_WEIGHT = 0.45f
 
+        private const val MIN_EVADE_PROBABILITY = 0.45f
+        private const val EVADE_PROBABILITY_SATURATION_DELTA = 25f
+
         private const val CALM_DWELL_MIN_MS = 7_000L
         private const val CALM_DWELL_MAX_MS = 13_000L
         private const val ACTIVE_DWELL_MIN_MS = 1_600L
         private const val ACTIVE_DWELL_MAX_MS = 3_400L
 
-        private const val MAX_TRANSITION_DURATION_MS = 950L
-        private const val MIN_TRANSITION_DURATION_MS = 260L
-
         private const val MIN_HOP_CELLS = 1
-        private const val MAX_HOP_CELLS = 8
+        private const val MAX_HOP_CELLS = 5
         private const val HOP_RADIUS_EPS = 1e-3f
 
-        private const val SPAWN_PREFERRED_SEPARATION_MULTIPLIER = 1.55f
+        private const val SPAWN_PREFERRED_SEPARATION_MULTIPLIER = 1.45f
         private const val BOXED_RETRY_DWELL_MS = 500L
         private const val CLOCK_EPOCH_JUMP_THRESHOLD_MS = 60_000L
-        private const val TRAJECTORY_SAMPLE_STEPS = 16
+        private const val TRAJECTORY_SAMPLE_STEPS = 24
     }
 }

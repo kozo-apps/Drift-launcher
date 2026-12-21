@@ -14,51 +14,54 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import com.madebykozo.driftlauncher.model.ThemeMode
 
-val DarkGridBackgroundColor = Color(0xFF1B1C20)
-val DarkGridDotColor = Color(0xFF4A4D58)
-val LightGridBackgroundColor = Color(0xFFF5F5F7)
-val LightGridDotColor = Color(0xFFB5B9C4)
+val DarkGridBackgroundColor = Color(0xFF111214)
+val DarkGridDotColor = Color(0xFF282A30)
+val DarkGridLineColor = Color(0xFF393C45)
 
-private val DarkSurfaceContainerLowest = Color(0xFF16171A)
-private val DarkSurfaceContainerLow = Color(0xFF212328)
-private val DarkSurfaceContainer = Color(0xFF26282F)
-private val DarkSurfaceContainerHigh = Color(0xFF2E3038)
-private val DarkSurfaceContainerHighest = Color(0xFF363943)
+val LightGridBackgroundColor = Color(0xFFF3F4F6)
+val LightGridDotColor = Color(0xFFC2C6D0)
+val LightGridLineColor = Color(0xFFA7ADBB)
+
+private val DarkSurfaceContainerLowest = Color(0xFF0D0E10)
+private val DarkSurfaceContainerLow = Color(0xFF151619)
+private val DarkSurfaceContainer = Color(0xFF1A1C20)
+private val DarkSurfaceContainerHigh = Color(0xFF202227)
+private val DarkSurfaceContainerHighest = Color(0xFF272A30)
 
 private val LightSurfaceContainerLowest = Color(0xFFFFFFFF)
-private val LightSurfaceContainerLow = Color(0xFFEFEFF3)
-private val LightSurfaceContainer = Color(0xFFE9E9EE)
-private val LightSurfaceContainerHigh = Color(0xFFE2E2E8)
-private val LightSurfaceContainerHighest = Color(0xFFDBDCE3)
+private val LightSurfaceContainerLow = Color(0xFFEDEEF1)
+private val LightSurfaceContainer = Color(0xFFE7E8EC)
+private val LightSurfaceContainerHigh = Color(0xFFE0E2E7)
+private val LightSurfaceContainerHighest = Color(0xFFD8DBE2)
 
 private val ExpressiveDarkGridColorScheme = darkColorScheme(
     primary = Color(0xFFC4B5FD),
     onPrimary = Color(0xFF241459),
-    primaryContainer = Color(0xFF3C2A7A),
+    primaryContainer = Color(0xFF342668),
     onPrimaryContainer = Color(0xFFEBE4FF),
     secondary = Color(0xFF7CE8D8),
     onSecondary = Color(0xFF003731),
-    secondaryContainer = Color(0xFF0E4F47),
+    secondaryContainer = Color(0xFF0D443D),
     onSecondaryContainer = Color(0xFFB4F7EC),
     tertiary = Color(0xFFFFB4B4),
     onTertiary = Color(0xFF5A161D),
-    tertiaryContainer = Color(0xFF7A2932),
+    tertiaryContainer = Color(0xFF6B252D),
     onTertiaryContainer = Color(0xFFFFDADA),
     background = DarkGridBackgroundColor,
-    onBackground = Color(0xFFF3F4F8),
+    onBackground = Color(0xFFE6E8EE),
     surface = DarkGridBackgroundColor,
-    onSurface = Color(0xFFF3F4F8),
-    surfaceVariant = Color(0xFF2B2D36),
-    onSurfaceVariant = Color(0xFFC5C7D2),
+    onSurface = Color(0xFFE6E8EE),
+    surfaceVariant = Color(0xFF22242A),
+    onSurfaceVariant = Color(0xFFB2B5C0),
     surfaceContainerLowest = DarkSurfaceContainerLowest,
     surfaceContainerLow = DarkSurfaceContainerLow,
     surfaceContainer = DarkSurfaceContainer,
     surfaceContainerHigh = DarkSurfaceContainerHigh,
     surfaceContainerHighest = DarkSurfaceContainerHighest,
-    outline = Color(0xFF8E91A0),
-    outlineVariant = Color(0xFF3E414D),
-    inverseSurface = Color(0xFFF3F4F8),
-    inverseOnSurface = Color(0xFF212328),
+    outline = Color(0xFF7E818F),
+    outlineVariant = Color(0xFF31343D),
+    inverseSurface = Color(0xFFE6E8EE),
+    inverseOnSurface = Color(0xFF151619),
     inversePrimary = Color(0xFF5643A3),
     error = Color(0xFFFFB4AB),
     onError = Color(0xFF690005),

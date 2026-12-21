@@ -1,6 +1,6 @@
 package com.madebykozo.driftlauncher.model
 
-const val GRID_SPACING_DP: Int = 28
+const val GRID_SPACING_DP: Int = 48
 
 enum class ThemeMode { DARK, LIGHT, SYSTEM }
 
@@ -8,7 +8,15 @@ enum class ChallengeType { MATH, CODING_MCQ, RANDOM }
 
 enum class MorphBarMode { SEARCH_ICON, ADD_WIDGET_PILL, ADD_WIDGET_CIRCLE, SEARCH_INPUT }
 
+enum class TopPillMode { STATUS, PANEL_EDIT, SETTINGS, HIDDEN }
+
 enum class HomePinResult { ADDED, REMOVED, FULL }
+
+data class StatusSnapshot(
+    val timeText: String,
+    val batteryPercent: Int,
+    val notificationCount: Int
+)
 
 data class AppInfo(
     val packageName: String,
@@ -19,7 +27,8 @@ data class AppInfo(
 data class SavedWidget(
     val appWidgetId: Int,
     val orderIndex: Int,
-    val heightDp: Int = 180
+    val heightDp: Int = 180,
+    val spanColumns: Int = 2
 )
 
 data class LauncherSettings(
@@ -29,7 +38,9 @@ data class LauncherSettings(
     val essentialPackages: List<String> = emptyList(),
     val restrictedPackages: Set<String> = emptySet(),
     val challengeType: ChallengeType = ChallengeType.RANDOM,
-    val savedWidgets: List<SavedWidget> = emptyList()
+    val savedWidgets: List<SavedWidget> = emptyList(),
+    val isFullScreen: Boolean = true,
+    val monochromeIcons: Boolean = false
 )
 
 data class GridAppState(

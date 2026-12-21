@@ -1,8 +1,16 @@
 package com.madebykozo.driftlauncher
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.SystemClock
+import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -12,9 +20,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,8 +35,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.madebykozo.driftlauncher.data.AppRepository
 import com.madebykozo.driftlauncher.data.LauncherPreferences
@@ -40,23 +52,28 @@ import com.madebykozo.driftlauncher.model.HomePinResult
 import com.madebykozo.driftlauncher.model.LauncherSettings
 import com.madebykozo.driftlauncher.model.MorphBarMode
 import com.madebykozo.driftlauncher.model.NavBarDriftState
+import com.madebykozo.driftlauncher.model.StatusSnapshot
+import com.madebykozo.driftlauncher.model.TopPillMode
+import com.madebykozo.driftlauncher.service.LauncherNotificationListener
 import com.madebykozo.driftlauncher.ui.components.DotGridBackground
 import com.madebykozo.driftlauncher.ui.home.ChallengeDialog
 import com.madebykozo.driftlauncher.ui.home.HomeScreen
 import com.madebykozo.driftlauncher.ui.morph.MorphingActionBar
+import com.madebykozo.driftlauncher.ui.morph.TopLeftMorphPill
 import com.madebykozo.driftlauncher.ui.search.SearchScreen
 import com.madebykozo.driftlauncher.ui.settings.SettingsScreen
 import com.madebykozo.driftlauncher.ui.theme.DriftLauncherTheme
 import com.madebykozo.driftlauncher.ui.theme.isDarkThemeActive
 import com.madebykozo.driftlauncher.ui.widgets.WidgetHostController
 import com.madebykozo.driftlauncher.ui.widgets.WidgetPage
+import java.util.Date
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-// Reversed pager direction: Page 0 = Widgets (left), Page 1 = Home (default landing page).
-private const val PAGE_WIDGETS = 0
+// Reversed pager direction: Page 0 = Panels (left), Page 1 = Home (default landing page).
+private const val PAGE_PANELS = 0
 private const val PAGE_HOME = 1
 
 private data class PendingChallenge(
@@ -73,25 +90,85 @@ fun LauncherRoot(
     resumeTick: Int,
     homePressTick: Int,
     onOpenUsageAccessSettings: () -> Unit,
+    onOpenNotificationAccessSettings: () -> Unit,
     onRequestDefaultHomeLauncher: () -> Unit,
-    onDarkThemeChanged: (Boolean) -> Unit
+    onDarkThemeChanged: (Boolean) -> Unit,
+    onFullScreenChanged: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val settings by preferences.settingsFlow.collectAsStateWithLifecycle(
         initialValue = LauncherSettings()
     )
     val allApps by appRepository.installedAppsFlow.collectAsStateWithLifecycle()
+    val rawNotificationCount by LauncherNotificationListener.activeNotificationCount.collectAsStateWithLifecycle()
 
     var hasUsageAccess by remember { mutableStateOf(false) }
+    var hasNotificationAccess by remember { mutableStateOf(false) }
     var usageMillisByPackage by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
 
     LaunchedEffect(resumeTick) {
-        val (permissionGranted, usageMap) = withContext(Dispatchers.IO) {
-            val granted = usageStatsRepository.hasUsageAccessPermission()
-            val stats = if (granted) usageStatsRepository.getTodayUsageMillis() else emptyMap()
-            granted to stats
+        val (usageGranted, notifGranted, usageMap) = withContext(Dispatchers.IO) {
+            val uGranted = usageStatsRepository.hasUsageAccessPermission()
+            val nGranted = LauncherNotificationListener.hasNotificationAccess(context)
+            val stats = if (uGranted) usageStatsRepository.getTodayUsageMillis() else emptyMap()
+            Triple(uGranted, nGranted, stats)
         }
-        hasUsageAccess = permissionGranted
+        hasUsageAccess = usageGranted
+        hasNotificationAccess = notifGranted
         usageMillisByPackage = usageMap
+    }
+
+    // Live clock time and battery level for TopLeftMorphPill STATUS mode.
+    var timeText by remember {
+        mutableStateOf(formatCurrentTime(context))
+    }
+    var batteryPercent by remember {
+        mutableIntStateOf(readBatteryPercent(context))
+    }
+
+    LaunchedEffect(resumeTick) {
+        timeText = formatCurrentTime(context)
+        batteryPercent = readBatteryPercent(context)
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_TIME_TICK,
+                    Intent.ACTION_TIME_CHANGED,
+                    Intent.ACTION_TIMEZONE_CHANGED -> {
+                        timeText = formatCurrentTime(context)
+                    }
+                    Intent.ACTION_BATTERY_CHANGED -> {
+                        batteryPercent = extractBatteryPercent(intent)
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_BATTERY_CHANGED)
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    val statusSnapshot = remember(timeText, batteryPercent, hasNotificationAccess, rawNotificationCount) {
+        StatusSnapshot(
+            timeText = timeText,
+            batteryPercent = batteryPercent,
+            notificationCount = if (hasNotificationAccess) rawNotificationCount else 0
+        )
     }
 
     val scope = rememberCoroutineScope()
@@ -100,9 +177,26 @@ fun LauncherRoot(
 
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var isSearchRiseSettled by remember { mutableStateOf(false) }
     var isSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    var isPanelEditMode by rememberSaveable { mutableStateOf(false) }
     var showWidgetPicker by rememberSaveable { mutableStateOf(false) }
     var pendingChallenge by remember { mutableStateOf<PendingChallenge?>(null) }
+
+    // Shared Home app centers reported by HomeScreen for smooth Search opening glide.
+    var homeAppPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
+
+    LaunchedEffect(isSearchOpen) {
+        if (!isSearchOpen) {
+            isSearchRiseSettled = false
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, settings.savedWidgets.isEmpty()) {
+        if (pagerState.currentPage != PAGE_PANELS || settings.savedWidgets.isEmpty()) {
+            isPanelEditMode = false
+        }
+    }
 
     // Shared DotGridBackground touch-warp state driven by HomeScreen and SearchScreen.
     var touchWarpPosition by remember { mutableStateOf<Offset?>(null) }
@@ -169,8 +263,10 @@ fun LauncherRoot(
         if (homePressTick > 0) {
             pendingChallenge = null
             showWidgetPicker = false
+            isPanelEditMode = false
             isSettingsOpen = false
             isSearchOpen = false
+            isSearchRiseSettled = false
             searchQuery = ""
             touchWarpPosition = null
             touchWarpIntensity = 0f
@@ -219,6 +315,7 @@ fun LauncherRoot(
             pendingChallenge = PendingChallenge(app = app, question = question)
         } else {
             isSearchOpen = false
+            isSearchRiseSettled = false
             searchQuery = ""
             appRepository.launchApp(app)
         }
@@ -232,8 +329,10 @@ fun LauncherRoot(
             isSettingsOpen -> isSettingsOpen = false
             isSearchOpen -> {
                 isSearchOpen = false
+                isSearchRiseSettled = false
                 searchQuery = ""
             }
+            isPanelEditMode -> isPanelEditMode = false
             pagerState.currentPage != PAGE_HOME -> {
                 scope.launch { pagerState.animateScrollToPage(PAGE_HOME) }
             }
@@ -248,17 +347,29 @@ fun LauncherRoot(
         onDarkThemeChanged(darkTheme)
     }
 
+    LaunchedEffect(settings.isFullScreen) {
+        onFullScreenChanged(settings.isFullScreen)
+    }
+
     DriftLauncherTheme(themeMode = settings.themeMode) {
         val hasWidgets = settings.savedWidgets.isNotEmpty()
         val morphBarMode = when {
             isSearchOpen -> MorphBarMode.SEARCH_INPUT
-            pagerState.currentPage == PAGE_WIDGETS && hasWidgets -> MorphBarMode.ADD_WIDGET_CIRCLE
-            pagerState.currentPage == PAGE_WIDGETS -> MorphBarMode.ADD_WIDGET_PILL
+            pagerState.currentPage == PAGE_PANELS && hasWidgets -> MorphBarMode.ADD_WIDGET_CIRCLE
+            pagerState.currentPage == PAGE_PANELS -> MorphBarMode.ADD_WIDGET_PILL
             else -> MorphBarMode.SEARCH_ICON
         }
 
+        val topPillMode = when {
+            isSettingsOpen -> TopPillMode.HIDDEN
+            isSearchOpen -> TopPillMode.SETTINGS
+            pagerState.currentPage == PAGE_PANELS -> TopPillMode.PANEL_EDIT
+            settings.isFullScreen -> TopPillMode.STATUS
+            else -> TopPillMode.HIDDEN
+        }
+
         Box(modifier = Modifier.fillMaxSize()) {
-            // Shared full-screen matte dot-grid background behind Pager and Search overlay.
+            // Shared full-screen sparse dim dot-grid + wandering line background.
             DotGridBackground(
                 isDarkTheme = darkTheme,
                 touchPosition = touchWarpPosition,
@@ -268,13 +379,14 @@ fun LauncherRoot(
 
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = !isSearchOpen && !isSettingsOpen && !showWidgetPicker,
+                userScrollEnabled = !isSearchOpen && !isSettingsOpen && !showWidgetPicker && !isPanelEditMode,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 when (page) {
-                    PAGE_WIDGETS -> WidgetPage(
+                    PAGE_PANELS -> WidgetPage(
                         savedWidgets = settings.savedWidgets,
                         widgetHostController = widgetHostController,
+                        isEditMode = isPanelEditMode,
                         showWidgetPicker = showWidgetPicker,
                         onDismissWidgetPicker = { showWidgetPicker = false },
                         onWidgetAdded = { widgetId ->
@@ -286,6 +398,12 @@ fun LauncherRoot(
                         onWidgetHeightChanged = { widgetId, newHeightDp ->
                             scope.launch { preferences.updateWidgetHeight(widgetId, newHeightDp) }
                         },
+                        onWidgetSpanChanged = { widgetId, newSpanColumns ->
+                            scope.launch { preferences.updateWidgetSpan(widgetId, newSpanColumns) }
+                        },
+                        onWidgetsReordered = { orderedIds ->
+                            scope.launch { preferences.reorderWidgets(orderedIds) }
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -294,6 +412,8 @@ fun LauncherRoot(
                         essentialApps = essentialApps,
                         aggressiveness = settings.aggressiveness,
                         usageMillisByPackage = usageMillisByPackage,
+                        monochromeIcons = settings.monochromeIcons,
+                        isFullScreen = settings.isFullScreen,
                         navBarState = navBarState,
                         onNavBarMetricsChanged = { containerWidthPx, searchWidthPx, pillWidthPx ->
                             if (containerWidthPx > 0f && searchWidthPx > 0f && pillWidthPx > 0f) {
@@ -314,6 +434,9 @@ fun LauncherRoot(
                             touchWarpPosition = position
                             touchWarpIntensity = intensity
                         },
+                        onHomeAppPositionsChanged = { positions ->
+                            homeAppPositions = positions
+                        },
                         getAppIcon = appRepository::getAppIcon,
                         onLaunchFloatingApp = ::launchWithFriction,
                         onLaunchEssentialApp = { app -> appRepository.launchApp(app) },
@@ -325,14 +448,17 @@ fun LauncherRoot(
 
             AnimatedVisibility(
                 visible = isSearchOpen && !isSettingsOpen,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 12 }),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 12 }),
+                enter = fadeIn(tween(durationMillis = 360, easing = FastOutSlowInEasing)),
+                exit = fadeOut(tween(durationMillis = 280, easing = FastOutSlowInEasing)),
                 modifier = Modifier.fillMaxSize()
             ) {
                 SearchScreen(
                     allApps = allApps,
                     homePackages = settings.homePackages,
+                    homeAppPositions = homeAppPositions,
                     searchQuery = searchQuery,
+                    monochromeIcons = settings.monochromeIcons,
+                    isSearchRiseSettled = isSearchRiseSettled,
                     getAppIcon = appRepository::getAppIcon,
                     onAppTap = ::launchWithFriction,
                     onToggleHomeApp = { app ->
@@ -354,10 +480,25 @@ fun LauncherRoot(
                         touchWarpPosition = position
                         touchWarpIntensity = intensity
                     },
-                    onOpenSettings = { isSettingsOpen = true },
                     modifier = Modifier.fillMaxSize()
                 )
             }
+
+            // Persistent top-left morphing pill across Panel (Edit), Main (Status in Full Screen), and Search (Settings).
+            TopLeftMorphPill(
+                mode = topPillMode,
+                statusSnapshot = statusSnapshot,
+                isPanelEditMode = isPanelEditMode,
+                onTogglePanelEdit = {
+                    if (settings.savedWidgets.isNotEmpty()) {
+                        isPanelEditMode = !isPanelEditMode
+                    } else {
+                        isPanelEditMode = false
+                    }
+                },
+                onOpenSettings = { isSettingsOpen = true },
+                modifier = Modifier.align(Alignment.TopStart)
+            )
 
             if (!isSettingsOpen) {
                 MorphingActionBar(
@@ -368,16 +509,21 @@ fun LauncherRoot(
                     isSearchOpen = isSearchOpen,
                     searchQuery = searchQuery,
                     onSearchQueryChange = { searchQuery = it },
-                    onSearchIconClick = { isSearchOpen = true },
+                    onSearchIconClick = {
+                        isSearchRiseSettled = false
+                        isSearchOpen = true
+                    },
                     onAddWidgetClick = { showWidgetPicker = true },
                     onClearOrCloseSearch = {
                         if (searchQuery.isNotEmpty()) {
                             searchQuery = ""
                         } else {
                             isSearchOpen = false
+                            isSearchRiseSettled = false
                         }
                     },
                     onPressStateChanged = { pressed -> isSearchBarPressed = pressed },
+                    onSearchRiseFinished = { isSearchRiseSettled = true },
                     isLightTheme = !darkTheme,
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
@@ -385,8 +531,16 @@ fun LauncherRoot(
 
             AnimatedVisibility(
                 visible = isSettingsOpen,
-                enter = fadeIn() + slideInVertically(initialOffsetY = { it / 10 }),
-                exit = fadeOut() + slideOutVertically(targetOffsetY = { it / 10 }),
+                enter = fadeIn(tween(durationMillis = 360, easing = FastOutSlowInEasing)) +
+                    slideInVertically(
+                        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+                        initialOffsetY = { it / 12 }
+                    ),
+                exit = fadeOut(tween(durationMillis = 280, easing = FastOutSlowInEasing)) +
+                    slideOutVertically(
+                        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                        targetOffsetY = { it / 12 }
+                    ),
                 modifier = Modifier.fillMaxSize()
             ) {
                 SettingsScreen(
@@ -394,15 +548,23 @@ fun LauncherRoot(
                     allApps = allApps,
                     resolvedEssentialPackages = resolvedEssentialPackages,
                     hasUsageAccess = hasUsageAccess,
+                    hasNotificationAccess = hasNotificationAccess,
                     getAppIcon = appRepository::getAppIcon,
                     onBack = { isSettingsOpen = false },
                     onThemeModeChange = { mode ->
                         scope.launch { preferences.setThemeMode(mode) }
                     },
+                    onFullScreenChange = { enabled ->
+                        scope.launch { preferences.setFullScreen(enabled) }
+                    },
+                    onMonochromeIconsChange = { enabled ->
+                        scope.launch { preferences.setMonochromeIcons(enabled) }
+                    },
                     onAggressivenessChange = { value ->
                         scope.launch { preferences.setAggressiveness(value) }
                     },
                     onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                    onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
                     onEssentialAppSelected = { slotIndex, packageName ->
                         scope.launch {
                             val seeded = resolvedEssentialPackages.toMutableList()
@@ -442,6 +604,7 @@ fun LauncherRoot(
                         val target = active.app
                         pendingChallenge = null
                         isSearchOpen = false
+                        isSearchRiseSettled = false
                         searchQuery = ""
                         appRepository.launchApp(target)
                     }
@@ -449,4 +612,23 @@ fun LauncherRoot(
             }
         }
     }
+}
+
+private fun formatCurrentTime(context: Context): String {
+    return DateFormat.getTimeFormat(context).format(Date())
+}
+
+private fun readBatteryPercent(context: Context): Int {
+    val batteryIntent = runCatching {
+        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    }.getOrNull()
+    return extractBatteryPercent(batteryIntent)
+}
+
+private fun extractBatteryPercent(intent: Intent?): Int {
+    if (intent == null) return 100
+    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+    if (level < 0 || scale <= 0) return 100
+    return ((level * 100f) / scale.toFloat()).toInt().coerceIn(0, 100)
 }

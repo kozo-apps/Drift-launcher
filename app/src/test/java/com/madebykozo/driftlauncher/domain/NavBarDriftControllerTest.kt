@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.random.Random
 
 class NavBarDriftControllerTest {
@@ -33,118 +35,76 @@ class NavBarDriftControllerTest {
         assertEquals(standardBounds.searchWidthPx, initial.searchWidth, 1e-3f)
         assertEquals(standardBounds.pillWidthPx, initial.pillWidth, 1e-3f)
 
-        // Resizing narrower clamps safely while preserving searchOnLeft and minGapPx
+        // Resizing narrower clamps safely while keeping search strictly on left and respecting minGapPx
         val narrower = standardBounds.copy(containerWidthPx = 700f)
         val resized = controller.initialize(narrower, nowMs = 500L)
         assertTrue(resized.searchOnLeft)
         assertWithinHorizontalMargins(resized.searchCenterX, resized.searchWidth, narrower)
         assertWithinHorizontalMargins(resized.pillCenterX, resized.pillWidth, narrower)
-        assertNonOverlapping(resized.searchCenterX, resized.pillCenterX, narrower)
+        assertSearchStrictlyLeftWithMinGap(resized.searchCenterX, resized.pillCenterX, narrower)
+        assertInsideSubtleZones(resized.searchCenterX, resized.pillCenterX, narrower, controller)
     }
 
     @Test
-    fun step_enforcesHorizontalBoundsAndNonOverlapAcrossHundredsOfSteps() {
+    fun step_neverSwapsSidesAndKeepsControlsStrictlyInSubtleLeftRightZonesAcrossMaxAggressiveness() {
         val controller = NavBarDriftController(Random(42))
-        controller.initialize(standardBounds, nowMs = 0L)
+        val initial = controller.initialize(standardBounds, nowMs = 0L)
+
+        val expectedTravelRoom = controller.computeTravelRoomPx(standardBounds)
+        assertTrue(
+            "Subtle travel room must stay small (<= ${NavBarDriftController.MAX_SUBTLE_DRIFT_PX}px), got $expectedTravelRoom",
+            expectedTravelRoom in 1f..NavBarDriftController.MAX_SUBTLE_DRIFT_PX
+        )
 
         var nowMs = 0L
-        var prev = controller.currentState()
-        var sawShiftWithoutSwap = false
-        var sawSwapToRight = false
-        var sawSwapBackToLeft = false
-        var prevStationarySide = prev.searchOnLeft
+        var movingFrames = 0
+        var minSearchX = initial.searchCenterX
+        var maxSearchX = initial.searchCenterX
+        var minPillX = initial.pillCenterX
+        var maxPillX = initial.pillCenterX
 
-        // Simulate 120 seconds in 50ms steps (2,400 steps)
+        // Simulate 120 seconds at maximum aggressiveness in 50ms steps (2,400 steps)
         for (i in 0 until 2_400) {
             nowMs += 50L
             val state = controller.step(
                 bounds = standardBounds,
-                aggressiveness = 0.85f,
+                aggressiveness = 1.0f,
                 isPaused = false,
                 nowMs = nowMs
             )
 
             assertTrue("searchCenterX must be finite", state.searchCenterX.isFinite())
             assertTrue("pillCenterX must be finite", state.pillCenterX.isFinite())
+            assertTrue("searchOnLeft must ALWAYS remain true (never swap)", state.searchOnLeft)
             assertWithinHorizontalMargins(state.searchCenterX, state.searchWidth, standardBounds)
             assertWithinHorizontalMargins(state.pillCenterX, state.pillWidth, standardBounds)
+            assertSearchStrictlyLeftWithMinGap(state.searchCenterX, state.pillCenterX, standardBounds)
+            assertInsideSubtleZones(state.searchCenterX, state.pillCenterX, standardBounds, controller)
 
-            if (!state.isMoving) {
-                assertNonOverlapping(state.searchCenterX, state.pillCenterX, standardBounds)
-                if (state.searchOnLeft) {
-                    assertTrue(state.searchCenterX < state.pillCenterX)
-                } else {
-                    assertTrue(state.searchCenterX > state.pillCenterX)
-                }
-
-                if (prev.isMoving) {
-                    if (state.searchOnLeft == prevStationarySide) {
-                        sawShiftWithoutSwap = true
-                    } else if (!state.searchOnLeft) {
-                        sawSwapToRight = true
-                    } else {
-                        sawSwapBackToLeft = true
-                    }
-                    prevStationarySide = state.searchOnLeft
-                }
-            }
-            prev = state
+            if (state.isMoving) movingFrames++
+            minSearchX = min(minSearchX, state.searchCenterX)
+            maxSearchX = max(maxSearchX, state.searchCenterX)
+            minPillX = min(minPillX, state.pillCenterX)
+            maxPillX = max(maxPillX, state.pillCenterX)
         }
 
-        assertTrue("Expected at least one same-side horizontal shift", sawShiftWithoutSwap)
-        assertTrue("Expected at least one swap placing search on right", sawSwapToRight)
-        assertTrue("Expected at least one swap returning search to left", sawSwapBackToLeft)
-    }
-
-    @Test
-    fun step_normalHorizontalShiftsMaintainMinGapAtEveryIntermediateFrame() {
-        val controller = NavBarDriftController(Random(99))
-        controller.initialize(standardBounds, nowMs = 0L)
-
-        var nowMs = 0L
-        var verifiedNormalShiftFrames = 0
-        var transitionFrames = ArrayList<com.madebykozo.driftlauncher.model.NavBarDriftState>()
-        var startSide = true
-        var wasMoving = false
-
-        for (i in 0 until 1_500) {
-            nowMs += 40L
-            val state = controller.step(
-                bounds = standardBounds,
-                aggressiveness = 0.9f,
-                isPaused = false,
-                nowMs = nowMs
-            )
-
-            if (state.isMoving) {
-                if (!wasMoving) {
-                    transitionFrames = ArrayList()
-                    startSide = state.searchOnLeft
-                }
-                transitionFrames.add(state)
-            } else if (wasMoving) {
-                val endSide = state.searchOnLeft
-                if (startSide == endSide) {
-                    // Normal horizontal shift: every single intermediate frame must obey minGapPx
-                    for (frame in transitionFrames) {
-                        assertWithinHorizontalMargins(frame.searchCenterX, frame.searchWidth, standardBounds)
-                        assertWithinHorizontalMargins(frame.pillCenterX, frame.pillWidth, standardBounds)
-                        assertNonOverlapping(frame.searchCenterX, frame.pillCenterX, standardBounds)
-                        verifiedNormalShiftFrames++
-                    }
-                }
-            }
-            wasMoving = state.isMoving
-        }
-
+        assertTrue("Expected smooth drifting across frames, got $movingFrames", movingFrames > 100)
+        val searchSpan = maxSearchX - minSearchX
+        val pillSpan = maxPillX - minPillX
+        assertTrue("Search should drift subtly (> 2px), got $searchSpan", searchSpan > 2f)
+        assertTrue("Pill should drift subtly (> 2px), got $pillSpan", pillSpan > 2f)
         assertTrue(
-            "Expected multiple intermediate frames of normal shifts to be verified, got $verifiedNormalShiftFrames",
-            verifiedNormalShiftFrames > 10
+            "Search drift range ($searchSpan) must not exceed subtle travel room ($expectedTravelRoom)",
+            searchSpan <= expectedTravelRoom + 1e-3f
+        )
+        assertTrue(
+            "Pill drift range ($pillSpan) must not exceed subtle travel room ($expectedTravelRoom)",
+            pillSpan <= expectedTravelRoom + 1e-3f
         )
     }
 
     @Test
-    fun step_tightContainerFitsSymmetricallyWithoutOverlap() {
+    fun step_tightContainerFitsSymmetricallyWithoutOverlapAndKeepsSearchOnLeft() {
         val tightBounds = NavBarBounds(
             containerWidthPx = 460f,
             searchWidthPx = 144f,
@@ -155,6 +115,8 @@ class NavBarDriftControllerTest {
         val controller = NavBarDriftController(Random(3))
         val initial = controller.initialize(tightBounds, nowMs = 0L)
 
+        assertTrue(initial.searchOnLeft)
+        assertTrue(initial.searchCenterX < initial.pillCenterX)
         val dist = abs(initial.pillCenterX - initial.searchCenterX)
         assertTrue(
             "Tight container must still avoid overlap: dist=$dist",
@@ -163,8 +125,9 @@ class NavBarDriftControllerTest {
         assertFalse(initial.isMoving)
 
         val stepped = controller.step(tightBounds, aggressiveness = 1.0f, isPaused = false, nowMs = 20_000L)
+        assertTrue(stepped.searchOnLeft)
         assertFalse(stepped.isMoving)
-        val steppedDist = abs(stepped.pillCenterX - stepped.searchCenterX)
+        val steppedDist = stepped.pillCenterX - stepped.searchCenterX
         assertTrue(steppedDist >= (tightBounds.searchWidthPx + tightBounds.pillWidthPx) * 0.5f - 1e-3f)
         // Verify symmetric outer margins
         val leftMargin = stepped.searchCenterX - stepped.searchWidth * 0.5f
@@ -173,9 +136,18 @@ class NavBarDriftControllerTest {
     }
 
     @Test
-    fun aggressiveness_scalesDwellFrequencyAndTransitionSpeedMonotonically() {
+    fun movement_usesSlowCalmTransitionsAndScalesDwellFrequencyGentlyWithAggressiveness() {
         val controller = NavBarDriftController(Random(1))
 
+        // Transition durations stay consistently slow & calm (2200..2600ms)
+        val calmDur = controller.computeTransitionDurationMs(0.0f)
+        val midDur = controller.computeTransitionDurationMs(0.5f)
+        val highDur = controller.computeTransitionDurationMs(1.0f)
+        assertTrue("Calm duration must be in 2200..2600ms, got $calmDur", calmDur in 2_200L..2_600L)
+        assertTrue("Mid duration must be in 2200..2600ms, got $midDur", midDur in 2_200L..2_600L)
+        assertTrue("High duration must be in 2200..2600ms, got $highDur", highDur in 2_200L..2_600L)
+
+        // Dwell intervals scale monotonically with aggressiveness
         val calmDwell = controller.computeDwellRangeMs(0.0f)
         val midDwell = controller.computeDwellRangeMs(0.5f)
         val highDwell = controller.computeDwellRangeMs(1.0f)
@@ -184,18 +156,12 @@ class NavBarDriftControllerTest {
         assertTrue(midDwell.last < calmDwell.last)
         assertTrue(highDwell.last < midDwell.last)
 
-        val calmDur = controller.computeTransitionDurationMs(0.0f)
-        val midDur = controller.computeTransitionDurationMs(0.5f)
-        val highDur = controller.computeTransitionDurationMs(1.0f)
-        assertTrue(midDur < calmDur)
-        assertTrue(highDur < midDur)
-
-        // Behavioral check: higher aggressiveness triggers more completed moves over the same window
+        // Behavioral check: higher aggressiveness triggers more completed subtle drifts over the same window
         val calmMoves = countCompletedMoves(aggressiveness = 0.0f, seed = 77)
-        val fastMoves = countCompletedMoves(aggressiveness = 1.0f, seed = 77)
+        val activeMoves = countCompletedMoves(aggressiveness = 1.0f, seed = 77)
         assertTrue(
-            "Higher aggressiveness should trigger more moves (calm=$calmMoves, fast=$fastMoves)",
-            fastMoves > calmMoves
+            "Higher aggressiveness should trigger more subtle drifts (calm=$calmMoves, active=$activeMoves)",
+            activeMoves > calmMoves
         )
     }
 
@@ -204,24 +170,26 @@ class NavBarDriftControllerTest {
         val controller = NavBarDriftController(Random(55))
         controller.initialize(standardBounds, nowMs = 0L)
 
-        // Advance until a move is actively in progress
+        // Advance until a calm drift is actively in progress
         var nowMs = 0L
         var movingState = controller.currentState()
         while (nowMs < 20_000L) {
             nowMs += 40L
             val state = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = false, nowMs = nowMs)
             if (state.isMoving) {
-                nowMs += 80L
+                nowMs += 400L
                 movingState = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = false, nowMs = nowMs)
                 break
             }
         }
         assertTrue("Expected controller to be moving before pause", movingState.isMoving)
+        assertTrue(movingState.searchOnLeft)
 
         // Pause immediately freezes current positions and sets isMoving = false
         nowMs += 20L
         val paused = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = true, nowMs = nowMs)
         assertFalse(paused.isMoving)
+        assertTrue(paused.searchOnLeft)
         assertEquals(movingState.searchCenterX, paused.searchCenterX, 1e-4f)
         assertEquals(movingState.pillCenterX, paused.pillCenterX, 1e-4f)
 
@@ -230,6 +198,7 @@ class NavBarDriftControllerTest {
             nowMs += 100L
             val s = controller.step(standardBounds, aggressiveness = 1.0f, isPaused = true, nowMs = nowMs)
             assertFalse(s.isMoving)
+            assertTrue(s.searchOnLeft)
             assertEquals(paused.searchCenterX, s.searchCenterX, 1e-4f)
             assertEquals(paused.pillCenterX, s.pillCenterX, 1e-4f)
         }
@@ -237,6 +206,7 @@ class NavBarDriftControllerTest {
         // Unpausing should NOT jump into motion immediately; it must dwell first
         val unpaused = controller.step(standardBounds, aggressiveness = 1.0f, isPaused = false, nowMs = nowMs + 50L)
         assertFalse("Unpaused controller must dwell before moving again", unpaused.isMoving)
+        assertTrue(unpaused.searchOnLeft)
     }
 
     private fun countCompletedMoves(aggressiveness: Float, seed: Int): Int {
@@ -245,9 +215,10 @@ class NavBarDriftControllerTest {
         var nowMs = 0L
         var wasMoving = false
         var completed = 0
-        repeat(1_200) {
-            nowMs += 50L // 60 seconds total
+        repeat(1_800) {
+            nowMs += 50L // 90 seconds total
             val state = controller.step(standardBounds, aggressiveness, isPaused = false, nowMs = nowMs)
+            assertTrue(state.searchOnLeft)
             if (wasMoving && !state.isMoving) {
                 completed++
             }
@@ -263,12 +234,36 @@ class NavBarDriftControllerTest {
         assertTrue("centerX ($centerX) <= maxCenter ($maxCenter)", centerX <= maxCenter + 1e-3f)
     }
 
-    private fun assertNonOverlapping(searchCenterX: Float, pillCenterX: Float, bounds: NavBarBounds) {
-        val minDist = (bounds.searchWidthPx + bounds.pillWidthPx) * 0.5f + bounds.minGapPx
-        val actualDist = abs(pillCenterX - searchCenterX)
+    private fun assertSearchStrictlyLeftWithMinGap(
+        searchCenterX: Float,
+        pillCenterX: Float,
+        bounds: NavBarBounds
+    ) {
+        val searchRight = searchCenterX + bounds.searchWidthPx * 0.5f
+        val pillLeft = pillCenterX - bounds.pillWidthPx * 0.5f
         assertTrue(
-            "Controls overlap: |pill($pillCenterX) - search($searchCenterX)| = $actualDist < $minDist",
-            actualDist >= minDist - 1e-3f
+            "Search right ($searchRight) + minGap (${bounds.minGapPx}) must be <= pill left ($pillLeft)",
+            searchRight + bounds.minGapPx <= pillLeft + 1e-3f
+        )
+    }
+
+    private fun assertInsideSubtleZones(
+        searchCenterX: Float,
+        pillCenterX: Float,
+        bounds: NavBarBounds,
+        controller: NavBarDriftController
+    ) {
+        val travelRoom = controller.computeTravelRoomPx(bounds)
+        val searchAnchor = bounds.sideMarginPx + bounds.searchWidthPx * 0.5f
+        val pillAnchor = bounds.containerWidthPx - bounds.sideMarginPx - bounds.pillWidthPx * 0.5f
+
+        assertTrue(
+            "Search ($searchCenterX) must stay in left subtle zone [$searchAnchor, ${searchAnchor + travelRoom}]",
+            searchCenterX >= searchAnchor - 1e-3f && searchCenterX <= searchAnchor + travelRoom + 1e-3f
+        )
+        assertTrue(
+            "Pill ($pillCenterX) must stay in right subtle zone [${pillAnchor - travelRoom}, $pillAnchor]",
+            pillCenterX >= pillAnchor - travelRoom - 1e-3f && pillCenterX <= pillAnchor + 1e-3f
         )
     }
 }

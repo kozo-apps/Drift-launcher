@@ -15,9 +15,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.madebykozo.driftlauncher.data.AppRepository
 import com.madebykozo.driftlauncher.data.LauncherPreferences
 import com.madebykozo.driftlauncher.data.UsageStatsRepository
+import com.madebykozo.driftlauncher.service.LauncherNotificationListener
 import com.madebykozo.driftlauncher.ui.widgets.WidgetHostController
 
 class MainActivity : ComponentActivity() {
@@ -29,6 +32,7 @@ class MainActivity : ComponentActivity() {
 
     private var resumeTick by mutableIntStateOf(0)
     private var homePressTick by mutableIntStateOf(0)
+    private var currentFullScreen: Boolean = true
 
     private val homeRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -39,6 +43,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applySystemBarStyle(darkTheme = true)
+        applyFullScreenMode(isFullScreen = currentFullScreen)
 
         preferences = LauncherPreferences(applicationContext)
         appRepository = AppRepository(applicationContext)
@@ -54,8 +59,10 @@ class MainActivity : ComponentActivity() {
                 resumeTick = resumeTick,
                 homePressTick = homePressTick,
                 onOpenUsageAccessSettings = ::openUsageAccessSettings,
+                onOpenNotificationAccessSettings = ::openNotificationAccessSettings,
                 onRequestDefaultHomeLauncher = ::requestDefaultHomeLauncher,
-                onDarkThemeChanged = ::applySystemBarStyle
+                onDarkThemeChanged = ::applySystemBarStyle,
+                onFullScreenChanged = ::applyFullScreenMode
             )
         }
     }
@@ -67,8 +74,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyFullScreenMode(currentFullScreen)
         appRepository.refreshApps()
         resumeTick++
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyFullScreenMode(currentFullScreen)
+        }
     }
 
     override fun onStop() {
@@ -99,10 +114,36 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = barStyle,
             navigationBarStyle = barStyle
         )
+        applyFullScreenMode(currentFullScreen)
+    }
+
+    private fun applyFullScreenMode(isFullScreen: Boolean) {
+        currentFullScreen = isFullScreen
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (isFullScreen) {
+            controller.hide(WindowInsetsCompat.Type.statusBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars())
+        }
     }
 
     private fun openUsageAccessSettings() {
         val intent = usageStatsRepository.createUsageAccessSettingsIntent()
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                // Ignore if device has no settings handler.
+            }
+        }
+    }
+
+    private fun openNotificationAccessSettings() {
+        val intent = LauncherNotificationListener.createNotificationAccessSettingsIntent()
         try {
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {

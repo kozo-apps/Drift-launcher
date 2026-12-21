@@ -3,6 +3,7 @@ package com.madebykozo.driftlauncher.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
@@ -51,7 +52,9 @@ class LauncherPreferences(private val context: Context) {
                     .filter { it.isNotBlank() }
                     .toSet(),
                 challengeType = parseChallengeType(prefs[KEY_CHALLENGE_TYPE]),
-                savedWidgets = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS])
+                savedWidgets = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS]),
+                isFullScreen = prefs[KEY_IS_FULL_SCREEN] ?: DEFAULT_IS_FULL_SCREEN,
+                monochromeIcons = prefs[KEY_MONOCHROME_ICONS] ?: DEFAULT_MONOCHROME_ICONS
             )
         }
 
@@ -181,6 +184,18 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setFullScreen(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_IS_FULL_SCREEN] = enabled
+        }
+    }
+
+    suspend fun setMonochromeIcons(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_MONOCHROME_ICONS] = enabled
+        }
+    }
+
     suspend fun setSavedWidgets(widgets: List<SavedWidget>) {
         val encoded = encodeSavedWidgets(widgets)
         dataStore.edit { prefs ->
@@ -188,20 +203,29 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
-    suspend fun addSavedWidget(appWidgetId: Int, heightDp: Int = DEFAULT_WIDGET_HEIGHT_DP) {
+    suspend fun addSavedWidget(
+        appWidgetId: Int,
+        heightDp: Int = DEFAULT_WIDGET_HEIGHT_DP,
+        spanColumns: Int = DEFAULT_WIDGET_SPAN_COLUMNS
+    ) {
         val clampedHeight = heightDp.coerceIn(MIN_WIDGET_HEIGHT_DP, MAX_WIDGET_HEIGHT_DP)
+        val clampedSpan = spanColumns.coerceIn(MIN_WIDGET_SPAN_COLUMNS, MAX_WIDGET_SPAN_COLUMNS)
         dataStore.edit { prefs ->
             val current = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS]).toMutableList()
             val existingIndex = current.indexOfFirst { it.appWidgetId == appWidgetId }
             if (existingIndex >= 0) {
-                current[existingIndex] = current[existingIndex].copy(heightDp = clampedHeight)
+                current[existingIndex] = current[existingIndex].copy(
+                    heightDp = clampedHeight,
+                    spanColumns = clampedSpan
+                )
             } else {
                 val nextOrder = (current.maxOfOrNull { it.orderIndex } ?: -1) + 1
                 current.add(
                     SavedWidget(
                         appWidgetId = appWidgetId,
                         orderIndex = nextOrder,
-                        heightDp = clampedHeight
+                        heightDp = clampedHeight,
+                        spanColumns = clampedSpan
                     )
                 )
             }
@@ -229,6 +253,46 @@ class LauncherPreferences(private val context: Context) {
                 }
             }
             prefs[KEY_SAVED_WIDGETS] = encodeSavedWidgets(updated)
+        }
+    }
+
+    suspend fun updateWidgetSpan(appWidgetId: Int, spanColumns: Int) {
+        val clampedSpan = spanColumns.coerceIn(MIN_WIDGET_SPAN_COLUMNS, MAX_WIDGET_SPAN_COLUMNS)
+        dataStore.edit { prefs ->
+            val updated = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS]).map { widget ->
+                if (widget.appWidgetId == appWidgetId) {
+                    widget.copy(spanColumns = clampedSpan)
+                } else {
+                    widget
+                }
+            }
+            prefs[KEY_SAVED_WIDGETS] = encodeSavedWidgets(updated)
+        }
+    }
+
+    suspend fun reorderWidgets(orderedIds: List<Int>) {
+        dataStore.edit { prefs ->
+            val current = decodeSavedWidgets(prefs[KEY_SAVED_WIDGETS])
+            val byId = current.associateBy { it.appWidgetId }
+            val seen = HashSet<Int>(current.size)
+            val reordered = ArrayList<SavedWidget>(current.size)
+
+            for (id in orderedIds) {
+                val widget = byId[id]
+                if (widget != null && seen.add(id)) {
+                    reordered.add(widget)
+                }
+            }
+            for (widget in current) {
+                if (seen.add(widget.appWidgetId)) {
+                    reordered.add(widget)
+                }
+            }
+
+            val reindexed = reordered.mapIndexed { index, widget ->
+                widget.copy(orderIndex = index)
+            }
+            prefs[KEY_SAVED_WIDGETS] = encodeSavedWidgets(reindexed)
         }
     }
 
@@ -265,10 +329,13 @@ class LauncherPreferences(private val context: Context) {
                 val orderIndex = parts[1].toIntOrNull() ?: return@mapNotNull null
                 val heightDp = (parts.getOrNull(2)?.toIntOrNull() ?: DEFAULT_WIDGET_HEIGHT_DP)
                     .coerceIn(MIN_WIDGET_HEIGHT_DP, MAX_WIDGET_HEIGHT_DP)
+                val spanColumns = (parts.getOrNull(3)?.toIntOrNull() ?: DEFAULT_WIDGET_SPAN_COLUMNS)
+                    .coerceIn(MIN_WIDGET_SPAN_COLUMNS, MAX_WIDGET_SPAN_COLUMNS)
                 SavedWidget(
                     appWidgetId = appWidgetId,
                     orderIndex = orderIndex,
-                    heightDp = heightDp
+                    heightDp = heightDp,
+                    spanColumns = spanColumns
                 )
             }
             .distinctBy { it.appWidgetId }
@@ -281,7 +348,11 @@ class LauncherPreferences(private val context: Context) {
             .sortedBy { it.orderIndex }
             .joinToString(separator = ";") { widget ->
                 val height = widget.heightDp.coerceIn(MIN_WIDGET_HEIGHT_DP, MAX_WIDGET_HEIGHT_DP)
-                "${widget.appWidgetId}:${widget.orderIndex}:$height"
+                val span = widget.spanColumns.coerceIn(
+                    MIN_WIDGET_SPAN_COLUMNS,
+                    MAX_WIDGET_SPAN_COLUMNS
+                )
+                "${widget.appWidgetId}:${widget.orderIndex}:$height:$span"
             }
     }
 
@@ -291,9 +362,14 @@ class LauncherPreferences(private val context: Context) {
 
         private const val LEGACY_THEME_MODE_AMOLED_DARK = "AMOLED_DARK"
         private const val DEFAULT_AGGRESSIVENESS = 0.5f
+        private const val DEFAULT_IS_FULL_SCREEN = true
+        private const val DEFAULT_MONOCHROME_ICONS = false
         private const val DEFAULT_WIDGET_HEIGHT_DP = 180
         private const val MIN_WIDGET_HEIGHT_DP = 100
         private const val MAX_WIDGET_HEIGHT_DP = 600
+        private const val DEFAULT_WIDGET_SPAN_COLUMNS = 2
+        private const val MIN_WIDGET_SPAN_COLUMNS = 1
+        private const val MAX_WIDGET_SPAN_COLUMNS = 2
 
         private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         private val KEY_AGGRESSIVENESS = floatPreferencesKey("aggressiveness")
@@ -302,6 +378,8 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_RESTRICTED_PACKAGES = stringSetPreferencesKey("restricted_packages")
         private val KEY_CHALLENGE_TYPE = stringPreferencesKey("challenge_type")
         private val KEY_SAVED_WIDGETS = stringPreferencesKey("saved_widgets")
+        private val KEY_IS_FULL_SCREEN = booleanPreferencesKey("is_full_screen")
+        private val KEY_MONOCHROME_ICONS = booleanPreferencesKey("monochrome_icons")
 
         internal fun parseThemeMode(raw: String?): ThemeMode {
             val normalized = raw?.trim()

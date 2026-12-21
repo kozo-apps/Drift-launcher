@@ -1,6 +1,6 @@
 package com.madebykozo.driftlauncher.domain
 
-import com.madebykozo.driftlauncher.model.GRID_SPACING_DP
+import com.madebykozo.driftlauncher.model.GridAppState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -11,14 +11,14 @@ import kotlin.random.Random
 
 class FloatingPhysicsEngineTest {
 
-    // 3x density phone screen: 1080x2200, 28dp -> 84px grid spacing, ~80dp -> 240px icon diameter
+    // 3x density phone screen: 1080x2400, sparse 48dp -> 144px dot grid, 92dp -> 276px outer shape
     private val standardBounds = ArenaBounds(
         widthPx = 1080f,
-        heightPx = 2200f,
+        heightPx = 2400f,
         topExclusionPx = 240f,
         bottomExclusionPx = 320f,
-        iconSizePx = 240f,
-        gridSpacingPx = GRID_SPACING_DP * 3f,
+        iconSizePx = 276f,
+        gridSpacingPx = 144f,
         paddingPx = 24f
     )
 
@@ -52,7 +52,7 @@ class FloatingPhysicsEngineTest {
             initial.map { it.packageName }
         )
 
-        // Verify exact grid dot alignment and non-overlap for every spawned app
+        // Verify exact grid dot alignment and non-overlap for every spawned app on sparse 48dp grid
         for (state in initial) {
             assertFalse(state.isMoving)
             assertFalse(state.isHeld)
@@ -78,7 +78,7 @@ class FloatingPhysicsEngineTest {
     }
 
     @Test
-    fun step_maintainsBoundsExclusionZonesGridSnappingAndNonOverlapAcrossManySteps() {
+    fun step_maintainsBoundsExclusionZonesGridSnappingAndNonOverlapOnSparseGrid() {
         val engine = FloatingPhysicsEngine(Random(7))
         val packages = (1..6).map { "com.test.app$it" }
         engine.syncApps(packages, standardBounds, nowMs = 0L)
@@ -97,8 +97,8 @@ class FloatingPhysicsEngineTest {
         val movedPackages = HashSet<String>()
         val initialCells = engine.currentStates().associate { it.packageName to (it.gridCol to it.gridRow) }
 
-        // Simulate 40 seconds in 50ms steps (800 steps)
-        for (i in 0 until 800) {
+        // Simulate 45 seconds in 50ms steps (900 steps)
+        for (i in 0 until 900) {
             nowMs += 50L
             val dt = dtVariants[i % dtVariants.size]
             val states = engine.step(
@@ -132,18 +132,18 @@ class FloatingPhysicsEngineTest {
                 }
             }
 
-            // Verify both anchor cells AND live interpolated positions never overlap (~80dp diameter)
+            // Verify both anchor cells AND live interpolated positions never overlap (92dp outer shapes)
             assertAllPairwiseNonOverlapping(states, standardBounds)
         }
 
         assertTrue(
-            "Expected all 6 apps to hop to new cells over 40s, moved=${movedPackages.size}",
+            "Expected all 6 apps to hop to new cells over 45s on sparse 48dp grid, moved=${movedPackages.size}",
             movedPackages.size == 6
         )
     }
 
     @Test
-    fun step_dwellThenMoveSmoothTransitionAndSettlesOnTargetCell() {
+    fun step_dwellThenMoveCalmSlowGlideAndSettlesOnTargetCell() {
         val engine = FloatingPhysicsEngine(Random(11))
         val initial = engine.syncApps(listOf("com.dwell.app"), standardBounds, nowMs = 1_000L).first()
         assertFalse(initial.isMoving)
@@ -152,6 +152,10 @@ class FloatingPhysicsEngineTest {
         val usageMs = 30 * 60_000L
         val expectedDwell = engine.computeDwellRangeMs(agg, usageMs)
         val expectedDuration = engine.computeTransitionDurationMs(agg, usageMs)
+        assertTrue(
+            "Transition duration must be slow and calm (1800..2600ms), got $expectedDuration",
+            expectedDuration in 1_800L..2_600L
+        )
         val usageMap = mapOf("com.dwell.app" to usageMs)
 
         // Remains stationary during minimum dwell period
@@ -187,7 +191,7 @@ class FloatingPhysicsEngineTest {
         val targetX = standardBounds.cellTopLeftX(movingState.gridCol)
         val targetY = standardBounds.cellTopLeftY(movingState.gridRow)
 
-        // Mid-transition should smoothly interpolate between start and target
+        // Mid-transition should smoothly ease through exact midpoint
         val midMs = moveStartMs + expectedDuration / 2L
         val midState = engine.step(0.016f, standardBounds, agg, usageMap, midMs).first()
         assertTrue("Expected isMoving=true mid-transition", midState.isMoving)
@@ -205,10 +209,30 @@ class FloatingPhysicsEngineTest {
     }
 
     @Test
-    fun frequencySpeedAndDistance_scaleMonotonicallyWithAggressivenessAndUsage() {
+    fun transitionDuration_staysConstantAndSlowWhileFrequencyAndHopDistanceScaleMonotonically() {
         val engine = FloatingPhysicsEngine(Random(1))
 
-        // 1. Scaling with aggressiveness (usage fixed at 0)
+        // 1. Transition duration MUST stay constant and slow (1800..2600ms) across ALL settings
+        val durationSamples = listOf(
+            engine.computeTransitionDurationMs(0.0f, 0L),
+            engine.computeTransitionDurationMs(0.5f, 0L),
+            engine.computeTransitionDurationMs(1.0f, 0L),
+            engine.computeTransitionDurationMs(0.5f, 30 * 60_000L),
+            engine.computeTransitionDurationMs(0.5f, 120 * 60_000L),
+            engine.computeTransitionDurationMs(1.0f, 300 * 60_000L),
+            engine.computeTransitionDurationMs(-3f, -10_000L),
+            engine.computeTransitionDurationMs(5f, 999 * 60_000L)
+        )
+        val constantDuration = durationSamples.first()
+        assertTrue(
+            "Glide transition duration must be strictly inside 1800..2600ms, got $constantDuration",
+            constantDuration in 1_800L..2_600L
+        )
+        for (sample in durationSamples) {
+            assertEquals("Glide speed must never speed up with aggressiveness or usage", constantDuration, sample)
+        }
+
+        // 2. Dwell frequency & hop distance scale monotonically with aggressiveness (usage fixed at 0)
         val dwellLowAgg = engine.computeDwellRangeMs(0.0f, 0L)
         val dwellMidAgg = engine.computeDwellRangeMs(0.5f, 0L)
         val dwellHighAgg = engine.computeDwellRangeMs(1.0f, 0L)
@@ -217,19 +241,13 @@ class FloatingPhysicsEngineTest {
         assertTrue(dwellMidAgg.last < dwellLowAgg.last)
         assertTrue(dwellHighAgg.last < dwellMidAgg.last)
 
-        val durLowAgg = engine.computeTransitionDurationMs(0.0f, 0L)
-        val durMidAgg = engine.computeTransitionDurationMs(0.5f, 0L)
-        val durHighAgg = engine.computeTransitionDurationMs(1.0f, 0L)
-        assertTrue(durMidAgg < durLowAgg)
-        assertTrue(durHighAgg < durMidAgg)
-
         val hopLowAgg = engine.computeMaxHopCells(0.0f, 0L)
         val hopMidAgg = engine.computeMaxHopCells(0.5f, 0L)
         val hopHighAgg = engine.computeMaxHopCells(1.0f, 0L)
         assertTrue(hopMidAgg > hopLowAgg)
         assertTrue(hopHighAgg > hopMidAgg)
 
-        // 2. Scaling with usageMillis (aggressiveness fixed at 0.5)
+        // 3. Dwell frequency & hop distance scale monotonically with usageMillis (aggressiveness fixed at 0.5)
         val dwellZeroUsage = engine.computeDwellRangeMs(0.5f, 0L)
         val dwellMidUsage = engine.computeDwellRangeMs(0.5f, 30 * 60_000L)
         val dwellHighUsage = engine.computeDwellRangeMs(0.5f, 120 * 60_000L)
@@ -238,43 +256,35 @@ class FloatingPhysicsEngineTest {
         assertTrue(dwellMidUsage.last < dwellZeroUsage.last)
         assertTrue(dwellHighUsage.last < dwellMidUsage.last)
 
-        val durZeroUsage = engine.computeTransitionDurationMs(0.5f, 0L)
-        val durMidUsage = engine.computeTransitionDurationMs(0.5f, 30 * 60_000L)
-        val durHighUsage = engine.computeTransitionDurationMs(0.5f, 120 * 60_000L)
-        assertTrue(durMidUsage < durZeroUsage)
-        assertTrue(durHighUsage < durMidUsage)
-
         val hopZeroUsage = engine.computeMaxHopCells(0.5f, 0L)
         val hopMidUsage = engine.computeMaxHopCells(0.5f, 30 * 60_000L)
         val hopHighUsage = engine.computeMaxHopCells(0.5f, 180 * 60_000L)
         assertTrue(hopMidUsage >= hopZeroUsage)
         assertTrue(hopHighUsage > hopZeroUsage)
 
-        // 3. Calm vs intense ranges match expected ballpark and clamp extreme inputs
+        // 4. Calibrated bounds on sparse 48dp grid and input clamping
         assertEquals(7_000L, dwellLowAgg.first)
         assertEquals(13_000L, dwellLowAgg.last)
-        assertEquals(950L, durLowAgg)
+        assertEquals(1, hopLowAgg)
 
         val intenseDwell = engine.computeDwellRangeMs(1.0f, 300 * 60_000L)
-        val intenseDur = engine.computeTransitionDurationMs(1.0f, 300 * 60_000L)
         val intenseHop = engine.computeMaxHopCells(1.0f, 300 * 60_000L)
         assertTrue(intenseDwell.first in 1_600L..2_400L)
         assertTrue(intenseDwell.last in 3_400L..4_500L)
-        assertTrue(intenseDur in 260L..360L)
-        assertTrue(intenseHop in 5..8)
+        assertTrue("Expected intense hop calibrated to 4..5 cells on sparse grid, got $intenseHop", intenseHop in 4..5)
 
         assertEquals(
             engine.computeDwellRangeMs(0f, 0L),
             engine.computeDwellRangeMs(-3f, -10_000L)
         )
         assertEquals(
-            engine.computeTransitionDurationMs(0f, 0L),
-            engine.computeTransitionDurationMs(-3f, -10_000L)
+            engine.computeMaxHopCells(0f, 0L),
+            engine.computeMaxHopCells(-3f, -10_000L)
         )
     }
 
     @Test
-    fun shouldEvade_obeysAggressivenessAndUsageThreshold() {
+    fun shouldEvade_andEvadeProbability_obeyThresholdAndScaleWithUsageAndAggressiveness() {
         val engine = FloatingPhysicsEngine(Random(1))
 
         assertFalse(engine.shouldEvade(aggressiveness = 0f, usageMillis = 120 * 60_000L))
@@ -282,6 +292,16 @@ class FloatingPhysicsEngineTest {
         assertFalse(engine.shouldEvade(aggressiveness = 0.5f, usageMillis = 10 * 60_000L))
         assertTrue(engine.shouldEvade(aggressiveness = 0.5f, usageMillis = 20 * 60_000L))
         assertTrue(engine.shouldEvade(aggressiveness = 1.0f, usageMillis = 10 * 60_000L))
+
+        // Probability is 0 below threshold and increases cleanly with usage * aggressiveness
+        assertEquals(0f, engine.computeEvadeProbability(0.5f, 10 * 60_000L), 1e-4f)
+        val probAtThreshold = engine.computeEvadeProbability(0.5f, 20 * 60_000L)
+        val probMid = engine.computeEvadeProbability(0.5f, 40 * 60_000L)
+        val probHigh = engine.computeEvadeProbability(0.8f, 45 * 60_000L)
+        assertTrue("Expected positive probability at threshold, got $probAtThreshold", probAtThreshold > 0.3f)
+        assertTrue("Expected higher probability at higher usage ($probMid > $probAtThreshold)", probMid > probAtThreshold)
+        assertTrue("Expected higher probability at higher score ($probHigh > $probMid)", probHigh > probMid)
+        assertEquals(1f, probHigh, 1e-4f)
     }
 
     @Test
@@ -312,6 +332,15 @@ class FloatingPhysicsEngineTest {
         val engine = FloatingPhysicsEngine(Random(123))
         engine.syncApps(listOf("com.sticky.app"), standardBounds, nowMs = 1_000L)
 
+        assertTrue(
+            "Evade transition should be calm yet noticeable (500..1000ms)",
+            FloatingPhysicsEngine.EVADE_TRANSITION_DURATION_MS in 500L..1_000L
+        )
+        assertTrue(
+            "Evade cooldown should exceed evade transition duration",
+            FloatingPhysicsEngine.EVADE_COOLDOWN_MS > FloatingPhysicsEngine.EVADE_TRANSITION_DURATION_MS
+        )
+
         val highUsageMs = 45 * 60_000L
         val halfIcon = standardBounds.iconSizePx * 0.5f
         var nowMs = 1_000L
@@ -334,7 +363,7 @@ class FloatingPhysicsEngineTest {
 
             assertTrue("Attempt $attempt should evade", evaded)
             val rightAfter = engine.currentStates().first()
-            assertTrue("Evade should trigger brisk transition", rightAfter.isMoving)
+            assertTrue("Evade should trigger smooth dodge transition", rightAfter.isMoving)
             assertEquals(FloatingPhysicsEngine.EVADE_COOLDOWN_MS, rightAfter.evasionCooldownMs)
 
             // Touching during cooldown must NOT evade
@@ -345,11 +374,11 @@ class FloatingPhysicsEngineTest {
                 bounds = standardBounds,
                 aggressiveness = 0.8f,
                 usageMillis = highUsageMs,
-                nowMs = nowMs + 100L
+                nowMs = nowMs + 150L
             )
             assertFalse("Should respect evade cooldown", duringCooldown)
 
-            // Step through the brisk ~160ms evasive hop to land on the new grid cell
+            // Step through the calm evasive hop to land on the new grid cell
             val landed = engine.step(
                 dtSeconds = 0.016f,
                 bounds = standardBounds,
@@ -358,8 +387,8 @@ class FloatingPhysicsEngineTest {
                 nowMs = nowMs + FloatingPhysicsEngine.EVADE_TRANSITION_DURATION_MS + 10L
             ).first()
 
-            assertFalse("Evade transition should finish briskly", landed.isMoving)
-            assertTrue("Cooldown should remain positive after 170ms", landed.evasionCooldownMs > 0L)
+            assertFalse("Evade transition should finish cleanly", landed.isMoving)
+            assertTrue("Cooldown should remain positive after landing", landed.evasionCooldownMs > 0L)
             assertAlignedToGridCell(landed.gridCol, landed.gridRow, landed.currentX, landed.currentY, standardBounds)
             assertInsideExclusionBounds(landed.currentX, landed.currentY, standardBounds)
 
@@ -369,7 +398,7 @@ class FloatingPhysicsEngineTest {
                 afterDist > beforeDist + standardBounds.iconSizePx * 0.75f
             )
 
-            // Advance past 600ms cooldown for the next touch attempt
+            // Advance past cooldown for the next touch attempt
             nowMs += FloatingPhysicsEngine.EVADE_COOLDOWN_MS + 50L
         }
 
@@ -415,9 +444,9 @@ class FloatingPhysicsEngineTest {
             nowMs += 25L
             val state = engine.step(0.025f, standardBounds, 0.9f, usageMap, nowMs).first()
             if (state.isMoving) {
-                // Step partway into the transition
-                nowMs += 100L
-                midHop = engine.step(0.1f, standardBounds, 0.9f, usageMap, nowMs).first()
+                // Step partway into the slow 2.2s glide
+                nowMs += 400L
+                midHop = engine.step(0.4f, standardBounds, 0.9f, usageMap, nowMs).first()
                 break
             }
         }
@@ -502,7 +531,7 @@ class FloatingPhysicsEngineTest {
     }
 
     private fun assertAllPairwiseNonOverlapping(
-        states: List<com.madebykozo.driftlauncher.model.GridAppState>,
+        states: List<GridAppState>,
         bounds: ArenaBounds
     ) {
         val minCenterDist = bounds.iconSizePx * FloatingPhysicsEngine.MIN_SEPARATION_MULTIPLIER

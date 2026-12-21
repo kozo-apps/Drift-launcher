@@ -17,7 +17,7 @@ class SearchWavyMotionTest {
             for (seed in seeds) {
                 for (index in 0 until 25) {
                     for (step in 0 until 60) {
-                        val timeSeconds = step * 0.17f
+                        val timeSeconds = step * 0.25f
                         val offset = SearchWavyMotion.computeOffset(
                             index = index,
                             timeSeconds = timeSeconds,
@@ -38,13 +38,13 @@ class SearchWavyMotionTest {
     }
 
     @Test
-    fun computeOffset_producesNonZeroSmoothMotionOverTime() {
+    fun computeOffset_producesNonZeroSmoothSlowMotionOverTime() {
         val maxRadiusPx = 18f
         var maxObserved = 0f
         var movedCount = 0
         var prev = SearchWavyMotion.computeOffset(index = 2, timeSeconds = 0f, maxRadiusPx = maxRadiusPx)
 
-        for (step in 1..40) {
+        for (step in 1..60) {
             val cur = SearchWavyMotion.computeOffset(
                 index = 2,
                 timeSeconds = step * 0.1f,
@@ -59,7 +59,43 @@ class SearchWavyMotionTest {
         }
 
         assertTrue("Expected noticeable orbital displacement, got $maxObserved", maxObserved > maxRadiusPx * 0.35f)
-        assertTrue("Expected continuous motion across time steps", movedCount >= 35)
+        assertTrue("Expected continuous motion across time steps", movedCount >= 55)
+    }
+
+    @Test
+    fun computeOffset_movesAtSlowMeditativeVelocity() {
+        val maxRadiusPx = 18f
+        val dt = 0.1f
+        var maxStepDisplacement = 0f
+        var totalStepDisplacement = 0f
+        var sampleCount = 0
+
+        for (index in 0 until 20) {
+            var prev = SearchWavyMotion.computeOffset(index = index, timeSeconds = 0f, maxRadiusPx = maxRadiusPx)
+            for (step in 1..100) {
+                val cur = SearchWavyMotion.computeOffset(
+                    index = index,
+                    timeSeconds = step * dt,
+                    maxRadiusPx = maxRadiusPx
+                )
+                val disp = hypot(cur.dx - prev.dx, cur.dy - prev.dy)
+                if (disp > maxStepDisplacement) maxStepDisplacement = disp
+                totalStepDisplacement += disp
+                sampleCount++
+                prev = cur
+            }
+        }
+
+        val avgStepDisplacement = totalStepDisplacement / sampleCount
+        // At ~0.28x reduced angular frequency, 0.1s displacement stays small (< 8% of maxRadiusPx)
+        assertTrue(
+            "Max 0.1s displacement ($maxStepDisplacement) should stay slow (< ${maxRadiusPx * 0.08f})",
+            maxStepDisplacement < maxRadiusPx * 0.08f
+        )
+        assertTrue(
+            "Average 0.1s displacement ($avgStepDisplacement) should still be perceptibly non-zero",
+            avgStepDisplacement > maxRadiusPx * 0.01f
+        )
     }
 
     @Test

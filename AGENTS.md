@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: `2` for `v0.1.0-alpha.2` (started at `1`; **strictly increment by `+1`** on every release).
-- **`versionName`**: `"0.1.0-alpha.2"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `3` for `v0.1.0-alpha.3` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-alpha.3"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -26,7 +26,9 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
   - `essential_packages`
   - `restricted_packages`
   - `challenge_type`
-  - `saved_widgets`
+  - `saved_widgets` (backward-compatible format: decodes legacy 3-field `appWidgetId:orderIndex:heightDp` with default `spanColumns = 2` and 4-field `appWidgetId:orderIndex:heightDp:spanColumns` with `spanColumns` clamped to `1..2`; encodes with 4 fields)
+  - `is_full_screen` (boolean, default `true`)
+  - `monochrome_icons` (boolean, default `false`)
 - **`ThemeMode.DARK` migration rule**: Legacy stored `"AMOLED_DARK"` values (as well as unknown or null values) in `theme_mode` MUST map safely to `ThemeMode.DARK` on read without crashing or resetting user preferences.
 
 ### CI Metadata Schema (`meta.json`) (Pinned)
@@ -34,8 +36,8 @@ CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and 
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 2,
-  "versionName": "0.1.0-alpha.2",
+  "versionCode": 3,
+  "versionName": "0.1.0-alpha.3",
   "buildType": "debug"
 }
 ```
@@ -52,6 +54,9 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
   - `android:stateNotNeeded="true"`
   - `android:windowSoftInputMode="adjustResize"`
   - `<intent-filter>` with `action.MAIN` and categories `HOME`, `DEFAULT`, and `LAUNCHER`.
+- `LauncherNotificationListener` (`service/LauncherNotificationListener.kt`):
+  - Declared as `<service android:name=".service.LauncherNotificationListener" android:exported="false" android:label="@string/app_name" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">` with `<action android:name="android.service.notification.NotificationListenerService" />`.
+  - Counts active non-ongoing notifications (excluding `FLAG_GROUP_SUMMARY` and `FLAG_FOREGROUND_SERVICE`) and falls back safely to `0` on error or listener disconnect.
 
 ### Debug APK Build & Signing Policy
 - CI (`.github/workflows/debug-apk.yml`) runs `./gradlew testDebugUnitTest assembleDebug` using the standard `debug` build type.
@@ -66,9 +71,9 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
 ## Shared Contracts
 
 Core domain models live in `app/src/main/java/com/madebykozo/driftlauncher/model/Models.kt`:
-- Constants: `GRID_SPACING_DP = 28` (single source of truth for dot grid drawing and physics anchor snapping)
-- Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`)
-- Data classes: `AppInfo`, `SavedWidget`, `LauncherSettings`, `GridAppState`, `NavBarDriftState`
+- Constants: `GRID_SPACING_DP = 48` (single source of truth for sparse dot grid drawing and physics anchor snapping)
+- Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `TopPillMode` (`STATUS`, `PANEL_EDIT`, `SETTINGS`, `HIDDEN`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`)
+- Data classes: `StatusSnapshot`, `AppInfo`, `SavedWidget` (with `spanColumns: Int = 2`, `1` = half width, `2` = full width), `LauncherSettings` (with `isFullScreen: Boolean = true`, `monochromeIcons: Boolean = false`), `GridAppState`, `NavBarDriftState`
 - Challenge hierarchy: `sealed interface ChallengeQuestion`, `MathQuestion`, `CodingMcqQuestion`
 
 Navigation pager direction (reversed):

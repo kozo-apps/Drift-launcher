@@ -23,15 +23,12 @@ class NavBarDriftController(
     private var pillCenterX: Float = 0f
     private var searchWidth: Float = 0f
     private var pillWidth: Float = 0f
-    private var searchOnLeft: Boolean = true
     private var isMoving: Boolean = false
 
-    private var isSwapTransition: Boolean = false
     private var startSearchX: Float = 0f
     private var startPillX: Float = 0f
     private var targetSearchX: Float = 0f
     private var targetPillX: Float = 0f
-    private var targetSearchOnLeft: Boolean = true
     private var transitionStartMs: Long = 0L
     private var transitionDurationMs: Long = MAX_TRANSITION_DURATION_MS
 
@@ -44,9 +41,7 @@ class NavBarDriftController(
         pillWidth = bounds.pillWidthPx.coerceAtLeast(0f)
 
         if (!initialized) {
-            searchOnLeft = true
-            targetSearchOnLeft = true
-            val (sx, px) = defaultRestingCenters(bounds, searchOnLeft = true)
+            val (sx, px) = defaultRestingCenters(bounds)
             searchCenterX = sx
             pillCenterX = px
             startSearchX = sx
@@ -54,15 +49,13 @@ class NavBarDriftController(
             targetSearchX = sx
             targetPillX = px
             isMoving = false
-            isSwapTransition = false
             dwellScheduled = false
             dwellAnchorMs = nowMs
             initialized = true
         } else {
-            val (clampedS, clampedP) = clampPairToBounds(
+            val (clampedS, clampedP) = clampPairToSubtleZones(
                 searchX = searchCenterX,
                 pillX = pillCenterX,
-                onLeft = searchOnLeft,
                 bounds = bounds
             )
             searchCenterX = clampedS
@@ -72,8 +65,6 @@ class NavBarDriftController(
             targetSearchX = clampedS
             targetPillX = clampedP
             isMoving = false
-            isSwapTransition = false
-            targetSearchOnLeft = searchOnLeft
         }
 
         return currentState()
@@ -97,6 +88,12 @@ class NavBarDriftController(
             .coerceIn(MIN_TRANSITION_DURATION_MS, MAX_TRANSITION_DURATION_MS)
     }
 
+    fun computeTravelRoomPx(bounds: NavBarBounds): Float {
+        if (isTightContainer(bounds)) return 0f
+        val slack = availableSlackPx(bounds)
+        return min(MAX_SUBTLE_DRIFT_PX, slack * SUBTLE_DRIFT_SLACK_FRACTION).coerceAtLeast(0f)
+    }
+
     fun step(
         bounds: NavBarBounds,
         aggressiveness: Float,
@@ -112,7 +109,6 @@ class NavBarDriftController(
 
         if (isPaused) {
             isMoving = false
-            isSwapTransition = false
             dwellScheduled = false
             dwellAnchorMs = nowMs
             return currentState()
@@ -121,7 +117,7 @@ class NavBarDriftController(
         val agg = aggressiveness.coerceIn(0f, 1f)
 
         if (isTightContainer(bounds)) {
-            val (sx, px) = symmetricTightCenters(bounds, searchOnLeft)
+            val (sx, px) = symmetricTightCenters(bounds)
             searchCenterX = sx
             pillCenterX = px
             startSearchX = sx
@@ -129,28 +125,19 @@ class NavBarDriftController(
             targetSearchX = sx
             targetPillX = px
             isMoving = false
-            isSwapTransition = false
             dwellScheduled = false
             dwellAnchorMs = nowMs
             return currentState()
         }
 
         if (isMoving) {
-            if (!isSwapTransition) {
-                // Keep normal shift strictly clamped and non-overlapping even if bounds changed.
-                val (s0, p0) = clampPairToBounds(startSearchX, startPillX, searchOnLeft, bounds)
-                val (s1, p1) = clampPairToBounds(targetSearchX, targetPillX, searchOnLeft, bounds)
-                startSearchX = s0
-                startPillX = p0
-                targetSearchX = s1
-                targetPillX = p1
-            } else {
-                startSearchX = clampCenterWithinMargins(startSearchX, searchWidth, bounds)
-                startPillX = clampCenterWithinMargins(startPillX, pillWidth, bounds)
-                val (s1, p1) = clampPairToBounds(targetSearchX, targetPillX, targetSearchOnLeft, bounds)
-                targetSearchX = s1
-                targetPillX = p1
-            }
+            // Keep start and target strictly inside the left/right subtle drift zones even if bounds changed.
+            val (s0, p0) = clampPairToSubtleZones(startSearchX, startPillX, bounds)
+            val (s1, p1) = clampPairToSubtleZones(targetSearchX, targetPillX, bounds)
+            startSearchX = s0
+            startPillX = p0
+            targetSearchX = s1
+            targetPillX = p1
 
             val duration = transitionDurationMs.coerceAtLeast(1L)
             val elapsed = (nowMs - transitionStartMs).coerceAtLeast(0L)
@@ -159,25 +146,27 @@ class NavBarDriftController(
             if (t >= 1f) {
                 searchCenterX = targetSearchX
                 pillCenterX = targetPillX
-                searchOnLeft = targetSearchOnLeft
                 isMoving = false
-                isSwapTransition = false
                 scheduleNextDwell(agg, nowMs)
             } else {
                 val eased = smoothStep(t)
                 searchCenterX = startSearchX + (targetSearchX - startSearchX) * eased
                 pillCenterX = startPillX + (targetPillX - startPillX) * eased
-                if (isSwapTransition && t >= 0.5f) {
-                    searchOnLeft = targetSearchOnLeft
-                }
             }
             return currentState()
         }
 
-        // Stationary dwell state: enforce bounds/non-overlap before checking dwell timer.
-        val (clampedS, clampedP) = clampPairToBounds(searchCenterX, pillCenterX, searchOnLeft, bounds)
+        // Stationary dwell state: enforce subtle zone bounds & non-overlap before checking dwell timer.
+        val (clampedS, clampedP) = clampPairToSubtleZones(searchCenterX, pillCenterX, bounds)
         searchCenterX = clampedS
         pillCenterX = clampedP
+
+        val travelRoom = computeTravelRoomPx(bounds)
+        if (travelRoom < MIN_SHIFT_TRAVEL_PX) {
+            dwellScheduled = false
+            dwellAnchorMs = nowMs
+            return currentState()
+        }
 
         if (!dwellScheduled) {
             val dwellRange = computeDwellRangeMs(agg)
@@ -188,44 +177,18 @@ class NavBarDriftController(
         }
 
         if (nowMs >= nextMoveAtMs) {
-            val extraSlack = extraSlackPx(bounds)
-            val shouldSwap = random.nextFloat() < SWAP_PROBABILITY || extraSlack < MIN_SHIFT_SLACK_PX
-            val durationMs = computeTransitionDurationMs(agg)
-
-            if (shouldSwap) {
-                val nextSide = !searchOnLeft
-                val (destS, destP) = pickValidPairForSide(
-                    bounds = bounds,
-                    onLeft = nextSide,
-                    currentSearchX = searchCenterX,
-                    currentPillX = pillCenterX
-                )
-                startSearchX = searchCenterX
-                startPillX = pillCenterX
-                targetSearchX = destS
-                targetPillX = destP
-                targetSearchOnLeft = nextSide
-                transitionStartMs = nowMs
-                transitionDurationMs = durationMs
-                isSwapTransition = true
-                isMoving = true
-            } else {
-                val (destS, destP) = pickValidPairForSide(
-                    bounds = bounds,
-                    onLeft = searchOnLeft,
-                    currentSearchX = searchCenterX,
-                    currentPillX = pillCenterX
-                )
-                startSearchX = searchCenterX
-                startPillX = pillCenterX
-                targetSearchX = destS
-                targetPillX = destP
-                targetSearchOnLeft = searchOnLeft
-                transitionStartMs = nowMs
-                transitionDurationMs = durationMs
-                isSwapTransition = false
-                isMoving = true
-            }
+            val (destS, destP) = pickSubtleDriftPair(
+                bounds = bounds,
+                currentSearchX = searchCenterX,
+                currentPillX = pillCenterX
+            )
+            startSearchX = searchCenterX
+            startPillX = pillCenterX
+            targetSearchX = destS
+            targetPillX = destP
+            transitionStartMs = nowMs
+            transitionDurationMs = computeTransitionDurationMs(agg)
+            isMoving = true
         }
 
         return currentState()
@@ -237,7 +200,7 @@ class NavBarDriftController(
         searchWidth = searchWidth,
         pillWidth = pillWidth,
         isMoving = isMoving,
-        searchOnLeft = searchOnLeft
+        searchOnLeft = true
     )
 
     private fun isTightContainer(bounds: NavBarBounds): Boolean {
@@ -248,7 +211,7 @@ class NavBarDriftController(
         return bounds.containerWidthPx < 2f * margin + sw + pw + gap
     }
 
-    private fun extraSlackPx(bounds: NavBarBounds): Float {
+    private fun availableSlackPx(bounds: NavBarBounds): Float {
         val margin = bounds.sideMarginPx.coerceAtLeast(0f)
         val sw = bounds.searchWidthPx.coerceAtLeast(0f)
         val pw = bounds.pillWidthPx.coerceAtLeast(0f)
@@ -256,22 +219,18 @@ class NavBarDriftController(
         return (bounds.containerWidthPx - (2f * margin + sw + pw + gap)).coerceAtLeast(0f)
     }
 
-    private fun defaultRestingCenters(bounds: NavBarBounds, searchOnLeft: Boolean): Pair<Float, Float> {
+    private fun defaultRestingCenters(bounds: NavBarBounds): Pair<Float, Float> {
         if (isTightContainer(bounds)) {
-            return symmetricTightCenters(bounds, searchOnLeft)
+            return symmetricTightCenters(bounds)
         }
         val margin = bounds.sideMarginPx.coerceAtLeast(0f)
         val sw = bounds.searchWidthPx.coerceAtLeast(0f)
         val pw = bounds.pillWidthPx.coerceAtLeast(0f)
         val w = bounds.containerWidthPx
-        return if (searchOnLeft) {
-            (margin + sw * 0.5f) to (w - margin - pw * 0.5f)
-        } else {
-            (w - margin - sw * 0.5f) to (margin + pw * 0.5f)
-        }
+        return (margin + sw * 0.5f) to (w - margin - pw * 0.5f)
     }
 
-    private fun symmetricTightCenters(bounds: NavBarBounds, searchOnLeft: Boolean): Pair<Float, Float> {
+    private fun symmetricTightCenters(bounds: NavBarBounds): Pair<Float, Float> {
         val w = bounds.containerWidthPx.coerceAtLeast(0f)
         val sw = bounds.searchWidthPx.coerceAtLeast(0f)
         val pw = bounds.pillWidthPx.coerceAtLeast(0f)
@@ -282,123 +241,73 @@ class NavBarDriftController(
             val slack = w - totalControls
             val actualGap = min(gap, slack).coerceAtLeast(0f)
             val actualMargin = ((slack - actualGap) * 0.5f).coerceAtLeast(0f)
-            if (searchOnLeft) {
-                (actualMargin + sw * 0.5f) to (w - actualMargin - pw * 0.5f)
-            } else {
-                (w - actualMargin - sw * 0.5f) to (actualMargin + pw * 0.5f)
-            }
+            (actualMargin + sw * 0.5f) to (w - actualMargin - pw * 0.5f)
         } else {
             val leftEdge = (w - totalControls) * 0.5f
-            if (searchOnLeft) {
-                (leftEdge + sw * 0.5f) to (leftEdge + sw + pw * 0.5f)
-            } else {
-                (leftEdge + pw + sw * 0.5f) to (leftEdge + pw * 0.5f)
-            }
+            (leftEdge + sw * 0.5f) to (leftEdge + sw + pw * 0.5f)
         }
     }
 
-    private fun clampCenterWithinMargins(centerX: Float, controlWidth: Float, bounds: NavBarBounds): Float {
-        val margin = bounds.sideMarginPx.coerceAtLeast(0f)
-        val half = controlWidth.coerceAtLeast(0f) * 0.5f
-        val minC = margin + half
-        val maxC = (bounds.containerWidthPx - margin - half).coerceAtLeast(minC)
-        val safe = if (centerX.isFinite()) centerX else (minC + maxC) * 0.5f
-        return safe.coerceIn(minC, maxC)
-    }
-
-    private fun clampPairToBounds(
+    private fun clampPairToSubtleZones(
         searchX: Float,
         pillX: Float,
-        onLeft: Boolean,
         bounds: NavBarBounds
     ): Pair<Float, Float> {
         if (isTightContainer(bounds)) {
-            return symmetricTightCenters(bounds, onLeft)
+            return symmetricTightCenters(bounds)
         }
         val margin = bounds.sideMarginPx.coerceAtLeast(0f)
         val sw = bounds.searchWidthPx.coerceAtLeast(0f)
         val pw = bounds.pillWidthPx.coerceAtLeast(0f)
         val gap = bounds.minGapPx.coerceAtLeast(0f)
+        val travelRoom = computeTravelRoomPx(bounds)
+
+        val searchMin = margin + sw * 0.5f
+        val searchMax = searchMin + travelRoom
+        val pillMax = bounds.containerWidthPx - margin - pw * 0.5f
+        val pillMin = pillMax - travelRoom
+
+        var sx = (if (searchX.isFinite()) searchX else searchMin).coerceIn(searchMin, searchMax)
+        var px = (if (pillX.isFinite()) pillX else pillMax).coerceIn(pillMin, pillMax)
+
+        // Belt-and-suspenders guard: guarantee searchRight + minGapPx <= pillLeft.
         val minCenterDist = (sw + pw) * 0.5f + gap
-
-        val leftW = if (onLeft) sw else pw
-        val rightW = if (onLeft) pw else sw
-        val rawLeftX = if (onLeft) searchX else pillX
-        val rawRightX = if (onLeft) pillX else searchX
-
-        val minLeft = margin + leftW * 0.5f
-        val maxRight = bounds.containerWidthPx - margin - rightW * 0.5f
-        val maxLeft = (maxRight - minCenterDist).coerceAtLeast(minLeft)
-        val minRight = (minLeft + minCenterDist).coerceAtMost(maxRight)
-
-        var lx = (if (rawLeftX.isFinite()) rawLeftX else minLeft).coerceIn(minLeft, maxLeft)
-        var rx = (if (rawRightX.isFinite()) rawRightX else maxRight).coerceIn(minRight, maxRight)
-
-        if (rx - lx < minCenterDist) {
-            val mid = (lx + rx) * 0.5f
-            var newLx = mid - minCenterDist * 0.5f
-            var newRx = mid + minCenterDist * 0.5f
-            if (newLx < minLeft) {
-                newLx = minLeft
-                newRx = minLeft + minCenterDist
-            }
-            if (newRx > maxRight) {
-                newRx = maxRight
-                newLx = maxRight - minCenterDist
-            }
-            lx = newLx.coerceIn(minLeft, maxLeft)
-            rx = newRx.coerceIn(minRight, maxRight)
+        if (px - sx < minCenterDist) {
+            sx = searchMin
+            px = pillMax
         }
 
-        return if (onLeft) lx to rx else rx to lx
+        return sx to px
     }
 
-    private fun pickValidPairForSide(
+    private fun pickSubtleDriftPair(
         bounds: NavBarBounds,
-        onLeft: Boolean,
         currentSearchX: Float,
         currentPillX: Float
     ): Pair<Float, Float> {
         if (isTightContainer(bounds)) {
-            return symmetricTightCenters(bounds, onLeft)
+            return symmetricTightCenters(bounds)
         }
 
         val margin = bounds.sideMarginPx.coerceAtLeast(0f)
         val sw = bounds.searchWidthPx.coerceAtLeast(0f)
         val pw = bounds.pillWidthPx.coerceAtLeast(0f)
-        val gap = bounds.minGapPx.coerceAtLeast(0f)
-        val minCenterDist = (sw + pw) * 0.5f + gap
+        val travelRoom = computeTravelRoomPx(bounds)
 
-        val leftW = if (onLeft) sw else pw
-        val rightW = if (onLeft) pw else sw
-        val minLeft = margin + leftW * 0.5f
-        val maxRight = bounds.containerWidthPx - margin - rightW * 0.5f
-        val maxLeft = (maxRight - minCenterDist).coerceAtLeast(minLeft)
-        val slack = (maxLeft - minLeft).coerceAtLeast(0f)
+        val searchMin = margin + sw * 0.5f
+        val pillMax = bounds.containerWidthPx - margin - pw * 0.5f
+        if (travelRoom <= 0f) {
+            return searchMin to pillMax
+        }
 
-        val minDesiredDelta = min(slack * 0.25f, 16f)
-        var bestSearch = if (onLeft) minLeft else maxRight
-        var bestPill = if (onLeft) maxRight else minLeft
+        val minDesiredDelta = travelRoom * 0.45f
+        var bestSearch = searchMin
+        var bestPill = pillMax
         var bestDelta = -1f
 
         repeat(SHIFT_CANDIDATE_ATTEMPTS) {
-            val lx: Float
-            val rx: Float
-            if (random.nextBoolean()) {
-                lx = minLeft + random.nextFloat() * slack
-                val rLow = lx + minCenterDist
-                val rSpan = (maxRight - rLow).coerceAtLeast(0f)
-                rx = rLow + random.nextFloat() * rSpan
-            } else {
-                val minRight = minLeft + minCenterDist
-                rx = minRight + random.nextFloat() * slack
-                val lHigh = rx - minCenterDist
-                val lSpan = (lHigh - minLeft).coerceAtLeast(0f)
-                lx = minLeft + random.nextFloat() * lSpan
-            }
-
-            val candS = if (onLeft) lx else rx
-            val candP = if (onLeft) rx else lx
+            val candS = searchMin + random.nextFloat() * travelRoom
+            val candP = pillMax - random.nextFloat() * travelRoom
             val delta = abs(candS - currentSearchX) + abs(candP - currentPillX)
             if (delta > bestDelta) {
                 bestDelta = delta
@@ -431,22 +340,23 @@ class NavBarDriftController(
     }
 
     private fun smoothStep(t: Float): Float {
-        val clamped = t.coerceIn(0f, 1f)
-        return clamped * clamped * (3f - 2f * clamped)
+        val c = t.coerceIn(0f, 1f)
+        return c * c * c * (c * (c * 6f - 15f) + 10f)
     }
 
     companion object {
-        const val SWAP_PROBABILITY = 0.35f
+        const val MAX_SUBTLE_DRIFT_PX = 24f
+        const val SUBTLE_DRIFT_SLACK_FRACTION = 0.28f
 
-        private const val CALM_DWELL_MIN_MS = 6_500L
+        private const val CALM_DWELL_MIN_MS = 7_000L
         private const val CALM_DWELL_MAX_MS = 12_000L
-        private const val ACTIVE_DWELL_MIN_MS = 1_800L
-        private const val ACTIVE_DWELL_MAX_MS = 3_800L
+        private const val ACTIVE_DWELL_MIN_MS = 2_400L
+        private const val ACTIVE_DWELL_MAX_MS = 4_800L
 
-        private const val MAX_TRANSITION_DURATION_MS = 900L
-        private const val MIN_TRANSITION_DURATION_MS = 300L
+        private const val MAX_TRANSITION_DURATION_MS = 2_600L
+        private const val MIN_TRANSITION_DURATION_MS = 2_200L
 
-        private const val MIN_SHIFT_SLACK_PX = 4f
+        private const val MIN_SHIFT_TRAVEL_PX = 1f
         private const val SHIFT_CANDIDATE_ATTEMPTS = 8
         private const val CLOCK_EPOCH_JUMP_THRESHOLD_MS = 60_000L
     }

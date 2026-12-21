@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.madebykozo.driftlauncher.ui.theme.rememberExpressiveIconShape
@@ -25,7 +26,8 @@ fun ShapeProgressRing(
     modifier: Modifier = Modifier,
     strokeColor: Color = MaterialTheme.colorScheme.primary,
     trackColor: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f),
-    strokeWidth: Dp = 4.dp
+    strokeWidth: Dp = 4.dp,
+    rotationDegrees: Float = 0f
 ) {
     if (progress <= 0f) return
 
@@ -35,7 +37,11 @@ fun ShapeProgressRing(
     val progressPath = remember { Path() }
     val pathMeasure = remember { PathMeasure() }
 
-    Canvas(modifier = modifier) {
+    Canvas(
+        modifier = modifier.graphicsLayer {
+            rotationZ = rotationDegrees
+        }
+    ) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
 
         val strokePx = strokeWidth.toPx().coerceAtLeast(1f)

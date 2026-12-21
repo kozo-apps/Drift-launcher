@@ -10,12 +10,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -60,6 +62,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
@@ -79,23 +82,28 @@ import com.madebykozo.driftlauncher.model.GridAppState
 import com.madebykozo.driftlauncher.model.NavBarDriftState
 import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
+import com.madebykozo.driftlauncher.ui.theme.MonochromeColorFilter
+import kotlin.math.abs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-private val FLOATING_ICON_SIZE = 80.dp
-private val FLOATING_ITEM_WIDTH = 88.dp
+private val FLOATING_ICON_SIZE = 92.dp
+private val FLOATING_ITEM_WIDTH = 98.dp
+private val FLOATING_INNER_ICON_SIZE = 36.dp
+private val TOP_PILL_EXCLUSION = 72.dp
 private val ESSENTIAL_BAR_HEIGHT = 72.dp
 private val ESSENTIAL_TOUCH_TARGET_SIZE = 56.dp
-private val ESSENTIAL_ICON_SIZE = 46.dp
+private val ESSENTIAL_ICON_SIZE = 38.dp
 private val SEARCH_CIRCLE_WIDTH = 70.dp
 private const val MAX_FLOATING_APPS = 6
 private const val MAX_ESSENTIAL_APPS = 3
-private const val HINT_DURATION_MS = 1800L
-private const val HOLD_TO_OPEN_MS = 520L
-private const val HOLD_EXPAND_SCALE = 1.2f
-private const val EVADE_WARP_PULSE_MS = 180L
+private const val HINT_DURATION_MS = 2000L
+private const val HOLD_TO_OPEN_MS = 620L
+private const val HOLD_EXPAND_SCALE = 1.18f
+private const val EVADE_WARP_PULSE_MS = 240L
+private const val POSITION_REPORT_EPSILON_PX = 0.5f
 
 @Composable
 fun HomeScreen(
@@ -103,10 +111,13 @@ fun HomeScreen(
     essentialApps: List<AppInfo>,
     aggressiveness: Float,
     usageMillisByPackage: Map<String, Long>,
+    monochromeIcons: Boolean,
+    isFullScreen: Boolean,
     navBarState: NavBarDriftState,
     onNavBarMetricsChanged: (containerWidthPx: Float, searchWidthPx: Float, pillWidthPx: Float) -> Unit,
     onNavBarPressChanged: (Boolean) -> Unit,
     onTouchWarpChanged: (position: Offset?, intensity: Float) -> Unit,
+    onHomeAppPositionsChanged: (Map<String, Offset>) -> Unit,
     getAppIcon: (String) -> ImageBitmap?,
     onLaunchFloatingApp: (AppInfo) -> Unit,
     onLaunchEssentialApp: (AppInfo) -> Unit,
@@ -123,6 +134,8 @@ fun HomeScreen(
 
     val physicsEngine = remember { FloatingPhysicsEngine() }
     var statesByPackage by remember { mutableStateOf<Map<String, GridAppState>>(emptyMap()) }
+    var rotationElapsedSeconds by remember { mutableFloatStateOf(0f) }
+    var lastReportedPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
 
     var hintMessage by remember { mutableStateOf<String?>(null) }
     var hintTriggerId by remember { mutableLongStateOf(0L) }
@@ -145,7 +158,29 @@ fun HomeScreen(
     val latestOnNavBarMetricsChanged by rememberUpdatedState(onNavBarMetricsChanged)
     val latestOnNavBarPressChanged by rememberUpdatedState(onNavBarPressChanged)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
+    val latestOnHomeAppPositionsChanged by rememberUpdatedState(onHomeAppPositionsChanged)
     val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
+
+    fun reportPositionsIfChanged(states: Map<String, GridAppState>, iconHalfPx: Float) {
+        val next = LinkedHashMap<String, Offset>(states.size)
+        for ((pkg, state) in states) {
+            next[pkg] = Offset(
+                x = state.currentX + iconHalfPx,
+                y = state.currentY + iconHalfPx
+            )
+        }
+        val changed = next.size != lastReportedPositions.size ||
+            next.any { (pkg, offset) ->
+                val prev = lastReportedPositions[pkg]
+                prev == null ||
+                    abs(prev.x - offset.x) > POSITION_REPORT_EPSILON_PX ||
+                    abs(prev.y - offset.y) > POSITION_REPORT_EPSILON_PX
+            }
+        if (changed) {
+            lastReportedPositions = next
+            latestOnHomeAppPositionsChanged(next)
+        }
+    }
 
     fun updateTouchWarp(position: Offset?, intensity: Float) {
         evadePulseJob?.cancel()
@@ -181,7 +216,8 @@ fun HomeScreen(
 
         val statusTopPx = WindowInsets.statusBars.getTop(density).toFloat()
         val cutoutTopPx = WindowInsets.displayCutout.getTop(density).toFloat()
-        val topExclusionPx = maxOf(statusTopPx, cutoutTopPx) + with(density) { 24.dp.toPx() }
+        // Reserve clean top clearance below status/cutout + TopLeftMorphPill in both Full Screen & Normal mode.
+        val topExclusionPx = maxOf(statusTopPx, cutoutTopPx) + with(density) { TOP_PILL_EXCLUSION.toPx() }
 
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
         val bottomExclusionPx = navBarBottomPx + with(density) { 128.dp.toPx() }
@@ -230,7 +266,9 @@ fun HomeScreen(
                     bounds = bounds,
                     nowMs = SystemClock.uptimeMillis()
                 )
-                statesByPackage = synced.associateBy { it.packageName }
+                val nextMap = synced.associateBy { it.packageName }
+                statesByPackage = nextMap
+                reportPositionsIfChanged(nextMap, bounds.iconSizePx * 0.5f)
             }
         }
 
@@ -240,13 +278,15 @@ fun HomeScreen(
             while (isActive) {
                 withFrameNanos { frameNanos ->
                     val currentBounds = latestBounds
+                    val dtSeconds = if (lastFrameNanos == 0L) {
+                        0f
+                    } else {
+                        ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    }
+                    lastFrameNanos = frameNanos
+                    rotationElapsedSeconds += dtSeconds
+
                     if (currentBounds.widthPx > 0f && currentBounds.heightPx > 0f) {
-                        val dtSeconds = if (lastFrameNanos == 0L) {
-                            0f
-                        } else {
-                            ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                        }
-                        lastFrameNanos = frameNanos
                         val stepped = physicsEngine.step(
                             dtSeconds = dtSeconds,
                             bounds = currentBounds,
@@ -254,7 +294,9 @@ fun HomeScreen(
                             usageMillisByPackage = latestUsageMap,
                             nowMs = SystemClock.uptimeMillis()
                         )
-                        statesByPackage = stepped.associateBy { it.packageName }
+                        val nextMap = stepped.associateBy { it.packageName }
+                        statesByPackage = nextMap
+                        reportPositionsIfChanged(nextMap, currentBounds.iconSizePx * 0.5f)
                     }
                 }
             }
@@ -304,9 +346,11 @@ fun HomeScreen(
                         app = app,
                         shapeIndex = index,
                         icon = getAppIcon(app.packageName),
+                        monochromeIcons = monochromeIcons,
                         iconSizePx = iconSizePx,
                         ringPaddingPx = ringPaddingPx,
                         stateProvider = { statesByPackage[app.packageName] },
+                        elapsedSecondsProvider = { rotationElapsedSeconds },
                         onPointerTouch = { pointerX, pointerY, nowMs ->
                             val usageMs = latestUsageMap[app.packageName] ?: 0L
                             val evaded = physicsEngine.onPointerTouch(
@@ -326,7 +370,9 @@ fun HomeScreen(
                                     usageMillisByPackage = latestUsageMap,
                                     nowMs = nowMs
                                 )
-                                statesByPackage = updated.associateBy { it.packageName }
+                                val nextMap = updated.associateBy { it.packageName }
+                                statesByPackage = nextMap
+                                reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
                             }
                             evaded
                         },
@@ -336,12 +382,14 @@ fun HomeScreen(
                                 held = held,
                                 nowMs = nowMs
                             )
-                            statesByPackage = updated.associateBy { it.packageName }
+                            val nextMap = updated.associateBy { it.packageName }
+                            statesByPackage = nextMap
+                            reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
                         },
                         onTouchWarpChanged = ::updateTouchWarp,
                         onEvaded = { pointerGlobalOffset ->
                             pulseEvadeWarp(pointerGlobalOffset)
-                            showHint("${app.label} jumped away")
+                            showHint("${app.label} drifted away")
                         },
                         onTapBlocked = {
                             showHint("Hold to open ${app.label}")
@@ -354,11 +402,11 @@ fun HomeScreen(
             }
         }
 
-        // Calm transient hint pill near the top safe area
+        // Calm transient hint pill positioned cleanly below TopLeftMorphPill when Full Screen is active
         AnimatedVisibility(
             visible = hintMessage != null,
-            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it / 2 },
-            exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { -it / 2 },
+            enter = fadeIn(tween(260)) + slideInVertically(tween(300)) { -it / 2 },
+            exit = fadeOut(tween(240)) + slideOutVertically(tween(260)) { -it / 2 },
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .windowInsetsPadding(
@@ -366,7 +414,11 @@ fun HomeScreen(
                         .union(WindowInsets.displayCutout)
                         .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
                 )
-                .padding(top = 14.dp, start = 24.dp, end = 24.dp)
+                .padding(
+                    top = if (isFullScreen) 64.dp else 14.dp,
+                    start = 24.dp,
+                    end = 24.dp
+                )
         ) {
             hintMessage?.let { text ->
                 Surface(
@@ -392,6 +444,7 @@ fun HomeScreen(
             EssentialPillNavBar(
                 essentialApps = visibleEssentialApps,
                 pillWidthDp = pillWidthDp,
+                monochromeIcons = monochromeIcons,
                 getAppIcon = getAppIcon,
                 onLaunchEssentialApp = onLaunchEssentialApp,
                 onNavBarPressChanged = latestOnNavBarPressChanged,
@@ -417,9 +470,11 @@ private fun FloatingAppNode(
     app: AppInfo,
     shapeIndex: Int,
     icon: ImageBitmap?,
+    monochromeIcons: Boolean,
     iconSizePx: Float,
     ringPaddingPx: Float,
     stateProvider: () -> GridAppState?,
+    elapsedSecondsProvider: () -> Float,
     onPointerTouch: (Float, Float, Long) -> Boolean,
     onSetHeld: (Boolean, Long) -> Unit,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
@@ -431,7 +486,7 @@ private fun FloatingAppNode(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val shakeOffsetPx = remember { Animatable(0f) }
-    val shakeAmplitudePx = with(density) { 7.dp.toPx() }
+    val shakeAmplitudePx = with(density) { 6.dp.toPx() }
 
     var isHeld by remember { mutableStateOf(false) }
     var holdProgress by remember { mutableFloatStateOf(0f) }
@@ -439,7 +494,7 @@ private fun FloatingAppNode(
 
     val holdScale by animateFloatAsState(
         targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
-        animationSpec = spring(dampingRatio = 0.68f, stiffness = 420f),
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = 165f),
         label = "floating_hold_scale"
     )
 
@@ -456,17 +511,15 @@ private fun FloatingAppNode(
             shakeOffsetPx.snapTo(0f)
             val offsets = floatArrayOf(
                 -shakeAmplitudePx,
-                shakeAmplitudePx,
-                -shakeAmplitudePx * 0.7f,
-                shakeAmplitudePx * 0.7f,
-                -shakeAmplitudePx * 0.35f,
+                shakeAmplitudePx * 0.85f,
+                -shakeAmplitudePx * 0.55f,
                 shakeAmplitudePx * 0.35f,
                 0f
             )
             for (target in offsets) {
                 shakeOffsetPx.animateTo(
                     targetValue = target,
-                    animationSpec = tween(durationMillis = 36)
+                    animationSpec = tween(durationMillis = 58)
                 )
             }
         }
@@ -531,7 +584,7 @@ private fun FloatingAppNode(
                         return@awaitEachGesture
                     }
 
-                    // Did not evade: hold stationary, expand to 1.2x, fill ShapeProgressRing & warp grid.
+                    // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
                     latestOnSetHeld(true, nowMs)
                     isHeld = true
                     holdProgress = 0f
@@ -610,20 +663,15 @@ private fun FloatingAppNode(
                     scaleY = holdScale
                 }
         ) {
-            ExpressiveAppIcon(
+            FloatingRotatingShapeContent(
                 icon = icon,
                 label = app.label,
                 shapeIndex = shapeIndex,
-                size = FLOATING_ICON_SIZE
+                monochromeIcons = monochromeIcons,
+                isHeld = isHeld,
+                holdProgress = holdProgress,
+                elapsedSecondsProvider = elapsedSecondsProvider
             )
-            if (isHeld || holdProgress > 0f) {
-                ShapeProgressRing(
-                    shapeIndex = shapeIndex,
-                    progress = holdProgress,
-                    strokeWidth = 4.dp,
-                    modifier = Modifier.matchParentSize()
-                )
-            }
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
@@ -639,9 +687,49 @@ private fun FloatingAppNode(
 }
 
 @Composable
+private fun BoxScope.FloatingRotatingShapeContent(
+    icon: ImageBitmap?,
+    label: String,
+    shapeIndex: Int,
+    monochromeIcons: Boolean,
+    isHeld: Boolean,
+    holdProgress: Float,
+    elapsedSecondsProvider: () -> Float
+) {
+    val rotationDeg = computeFloatingShapeRotationDegrees(shapeIndex, elapsedSecondsProvider())
+    ExpressiveAppIcon(
+        icon = icon,
+        label = label,
+        shapeIndex = shapeIndex,
+        size = FLOATING_ICON_SIZE,
+        iconSize = FLOATING_INNER_ICON_SIZE,
+        shapeRotationDegrees = rotationDeg,
+        monochrome = monochromeIcons
+    )
+    if (isHeld || holdProgress > 0f) {
+        ShapeProgressRing(
+            shapeIndex = shapeIndex,
+            progress = holdProgress,
+            strokeWidth = 4.dp,
+            rotationDegrees = rotationDeg,
+            modifier = Modifier.matchParentSize()
+        )
+    }
+}
+
+private fun computeFloatingShapeRotationDegrees(shapeIndex: Int, elapsedSeconds: Float): Float {
+    val direction = if (shapeIndex % 2 == 0) 1f else -1f
+    val speedDegPerSec = 7.2f + (Math.floorMod(shapeIndex, 4) * 0.85f)
+    val initialPhase = (shapeIndex * 37f) % 360f
+    val raw = initialPhase + elapsedSeconds * direction * speedDegPerSec
+    return ((raw % 360f) + 360f) % 360f
+}
+
+@Composable
 private fun EssentialPillNavBar(
     essentialApps: List<AppInfo>,
     pillWidthDp: Dp,
+    monochromeIcons: Boolean,
     getAppIcon: (String) -> ImageBitmap?,
     onLaunchEssentialApp: (AppInfo) -> Unit,
     onNavBarPressChanged: (Boolean) -> Unit,
@@ -684,7 +772,8 @@ private fun EssentialPillNavBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
         ) {
-            essentialApps.forEachIndexed { index, app ->
+            essentialApps.forEach { app ->
+                val appIcon = getAppIcon(app.packageName)
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -700,13 +789,24 @@ private fun EssentialPillNavBar(
                             contentDescription = app.label
                         }
                 ) {
-                    ExpressiveAppIcon(
-                        icon = getAppIcon(app.packageName),
-                        label = app.label,
-                        shapeIndex = index,
-                        size = ESSENTIAL_ICON_SIZE,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                    )
+                    if (appIcon != null) {
+                        Image(
+                            bitmap = appIcon,
+                            contentDescription = app.label,
+                            contentScale = ContentScale.Fit,
+                            colorFilter = if (monochromeIcons) MonochromeColorFilter else null,
+                            modifier = Modifier.size(ESSENTIAL_ICON_SIZE)
+                        )
+                    } else {
+                        val monogram = app.label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                        Text(
+                            text = monogram,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }

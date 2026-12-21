@@ -7,6 +7,9 @@ import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
@@ -23,6 +26,7 @@ import com.madebykozo.driftlauncher.model.AppInfo
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -99,9 +103,32 @@ class AppRepository(private val context: Context) {
         iconCache[packageName]?.let { return it }
         val drawable = getAppIconDrawable(packageName) ?: return null
         val bitmap = runCatching {
-            drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX).asImageBitmap()
+            renderAppIconBitmap(drawable).asImageBitmap()
         }.getOrNull() ?: return null
         return iconCache.putIfAbsent(packageName, bitmap) ?: bitmap
+    }
+
+    private fun renderAppIconBitmap(drawable: Drawable): Bitmap {
+        val foreground = (drawable as? AdaptiveIconDrawable)?.foreground
+        if (foreground != null) {
+            val bitmap = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            val inset = (ICON_SIZE_PX * AdaptiveIconDrawable.getExtraInsetFraction()).roundToInt()
+            val previousBounds = foreground.copyBounds()
+            try {
+                foreground.setBounds(
+                    -inset,
+                    -inset,
+                    ICON_SIZE_PX + inset,
+                    ICON_SIZE_PX + inset
+                )
+                foreground.draw(canvas)
+            } finally {
+                foreground.bounds = previousBounds
+            }
+            return bitmap
+        }
+        return drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX)
     }
 
     fun getAppIconDrawable(packageName: String): Drawable? {

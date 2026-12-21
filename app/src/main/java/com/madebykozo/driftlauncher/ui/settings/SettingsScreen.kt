@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.PhotoCamera
@@ -58,6 +59,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -98,11 +100,15 @@ fun SettingsScreen(
     allApps: List<AppInfo>,
     resolvedEssentialPackages: List<String>,
     hasUsageAccess: Boolean,
+    hasNotificationAccess: Boolean,
     getAppIcon: (String) -> ImageBitmap?,
     onBack: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
+    onFullScreenChange: (Boolean) -> Unit,
+    onMonochromeIconsChange: (Boolean) -> Unit,
     onAggressivenessChange: (Float) -> Unit,
     onOpenUsageAccessSettings: () -> Unit,
+    onOpenNotificationAccessSettings: () -> Unit,
     onEssentialAppSelected: (Int, String) -> Unit,
     onRemoveHomeApp: (String) -> Unit,
     onToggleRestrictedApp: (String) -> Unit,
@@ -162,12 +168,12 @@ fun SettingsScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Appearance
+            // 1. Appearance & Display
             item(key = "appearance") {
                 SettingsSectionCard(
                     icon = Icons.Rounded.Palette,
-                    title = "Appearance",
-                    subtitle = "Choose between the matte dark-grey dot-grid, light, or system theme"
+                    title = "Appearance & Display",
+                    subtitle = "Choose your theme, full-screen status pill mode, and app icon styling"
                 ) {
                     val themeOptions = listOf(
                         ThemeMode.DARK to "Dark (Grid)",
@@ -195,17 +201,84 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingsSwitchRow(
+                        title = "Full Screen Mode",
+                        description = "Full Screen hides the system status bar and shows the compact top-left status pill on the Main screen. Normal mode restores the system status bar and hides the top-left status pill.",
+                        checked = settings.isFullScreen,
+                        onCheckedChange = onFullScreenChange
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingsSwitchRow(
+                        title = "Grey / Monochrome App Icons",
+                        description = "Renders app icons in calm greyscale across Home, Search, and the Essential bar.",
+                        checked = settings.monochromeIcons,
+                        onCheckedChange = onMonochromeIconsChange
+                    )
                 }
             }
 
-            // 2. Drift & Usage Friction
+            // 2. Permissions & Status Pill
+            item(key = "status_pill_permissions") {
+                SettingsSectionCard(
+                    icon = Icons.Rounded.Notifications,
+                    title = "Permissions & Status Pill",
+                    subtitle = "Let the compact top-left status pill display active notification counts"
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Notification Access",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        PermissionStatusBadge(isGranted = hasNotificationAccess)
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = "Allows the top-left status pill to show active notification counts while in Full Screen mode.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    FilledTonalButton(
+                        onClick = onOpenNotificationAccessSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp)
+                    ) {
+                        Text(text = "Open Notification Access")
+                    }
+                }
+            }
+
+            // 3. Drift & Usage Friction
             item(key = "drift_friction") {
                 val clampedAggressiveness = settings.aggressiveness.coerceIn(0f, 1f)
                 val aggressivenessPercent = (clampedAggressiveness * 100f).roundToInt()
                 SettingsSectionCard(
                     icon = Icons.Rounded.Tune,
                     title = "Drift & Usage Friction",
-                    subtitle = "Scales grid-hop frequency, speed, distance, nav-bar shifting, and evasive jumps alongside daily app usage."
+                    subtitle = "Scales hop frequency, distance, and evasion alongside daily app usage while keeping movement speed consistently slow and calm."
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -273,7 +346,7 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(4.dp))
-                            UsageAccessBadge(hasUsageAccess = hasUsageAccess)
+                            PermissionStatusBadge(isGranted = hasUsageAccess)
                         }
 
                         FilledTonalButton(
@@ -607,13 +680,49 @@ private fun SettingsSectionCard(
 }
 
 @Composable
-private fun UsageAccessBadge(hasUsageAccess: Boolean) {
-    val containerColor = if (hasUsageAccess) {
+private fun SettingsSwitchRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}
+
+@Composable
+private fun PermissionStatusBadge(isGranted: Boolean) {
+    val containerColor = if (isGranted) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
         MaterialTheme.colorScheme.errorContainer
     }
-    val contentColor = if (hasUsageAccess) {
+    val contentColor = if (isGranted) {
         MaterialTheme.colorScheme.onPrimaryContainer
     } else {
         MaterialTheme.colorScheme.onErrorContainer
@@ -628,7 +737,7 @@ private fun UsageAccessBadge(hasUsageAccess: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
-                imageVector = if (hasUsageAccess) {
+                imageVector = if (isGranted) {
                     Icons.Rounded.CheckCircle
                 } else {
                     Icons.Rounded.WarningAmber
@@ -638,7 +747,7 @@ private fun UsageAccessBadge(hasUsageAccess: Boolean) {
                 modifier = Modifier.size(14.dp)
             )
             Text(
-                text = if (hasUsageAccess) "Granted" else "Not granted",
+                text = if (isGranted) "Granted" else "Not granted",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                 color = contentColor
             )
