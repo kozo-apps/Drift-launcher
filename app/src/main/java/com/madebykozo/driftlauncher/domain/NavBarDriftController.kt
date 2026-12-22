@@ -19,6 +19,10 @@ class NavBarDriftController(
     private val random: Random = Random.Default
 ) {
     private var initialized: Boolean = false
+    private var lastBounds: NavBarBounds? = null
+    private var simTimeMs: Long = 0L
+    private var paused: Boolean = false
+
     private var searchCenterX: Float = 0f
     private var pillCenterX: Float = 0f
     private var searchWidth: Float = 0f
@@ -36,7 +40,18 @@ class NavBarDriftController(
     private var dwellAnchorMs: Long = 0L
     private var nextMoveAtMs: Long = 0L
 
-    fun initialize(bounds: NavBarBounds, nowMs: Long = 0L): NavBarDriftState {
+    fun setPaused(paused: Boolean) {
+        this.paused = paused
+    }
+
+    fun isPaused(): Boolean = paused
+
+    fun initialize(bounds: NavBarBounds): NavBarDriftState {
+        if (initialized && bounds == lastBounds) {
+            return currentState()
+        }
+
+        lastBounds = bounds
         searchWidth = bounds.searchWidthPx.coerceAtLeast(0f)
         pillWidth = bounds.pillWidthPx.coerceAtLeast(0f)
 
@@ -50,21 +65,40 @@ class NavBarDriftController(
             targetPillX = px
             isMoving = false
             dwellScheduled = false
-            dwellAnchorMs = nowMs
+            dwellAnchorMs = simTimeMs
             initialized = true
+        } else if (isMoving) {
+            val currentValid = isPairValidInBounds(searchCenterX, pillCenterX, bounds) &&
+                isPairValidInBounds(startSearchX, startPillX, bounds) &&
+                isPairValidInBounds(targetSearchX, targetPillX, bounds)
+            if (!currentValid) {
+                val (clampedS, clampedP) = clampPairToSubtleZones(
+                    searchX = searchCenterX,
+                    pillX = pillCenterX,
+                    bounds = bounds
+                )
+                searchCenterX = clampedS
+                pillCenterX = clampedP
+                startSearchX = clampedS
+                startPillX = clampedP
+                targetSearchX = clampedS
+                targetPillX = clampedP
+                isMoving = false
+            }
         } else {
-            val (clampedS, clampedP) = clampPairToSubtleZones(
-                searchX = searchCenterX,
-                pillX = pillCenterX,
-                bounds = bounds
-            )
-            searchCenterX = clampedS
-            pillCenterX = clampedP
-            startSearchX = clampedS
-            startPillX = clampedP
-            targetSearchX = clampedS
-            targetPillX = clampedP
-            isMoving = false
+            if (!isPairValidInBounds(searchCenterX, pillCenterX, bounds)) {
+                val (clampedS, clampedP) = clampPairToSubtleZones(
+                    searchX = searchCenterX,
+                    pillX = pillCenterX,
+                    bounds = bounds
+                )
+                searchCenterX = clampedS
+                pillCenterX = clampedP
+                startSearchX = clampedS
+                startPillX = clampedP
+                targetSearchX = clampedS
+                targetPillX = clampedP
+            }
         }
 
         return currentState()
@@ -95,25 +129,26 @@ class NavBarDriftController(
     }
 
     fun step(
+        deltaMs: Long,
         bounds: NavBarBounds,
         aggressiveness: Float,
-        isPaused: Boolean,
-        nowMs: Long
+        isPaused: Boolean = this.paused
     ): NavBarDriftState {
         if (!initialized) {
-            initialize(bounds, nowMs)
+            initialize(bounds)
         }
 
-        searchWidth = bounds.searchWidthPx.coerceAtLeast(0f)
-        pillWidth = bounds.pillWidthPx.coerceAtLeast(0f)
-
         if (isPaused) {
-            isMoving = false
-            dwellScheduled = false
-            dwellAnchorMs = nowMs
+            // Freeze simulation clock, positions, in-flight transition progress, and remaining dwell timer.
             return currentState()
         }
 
+        lastBounds = bounds
+        searchWidth = bounds.searchWidthPx.coerceAtLeast(0f)
+        pillWidth = bounds.pillWidthPx.coerceAtLeast(0f)
+
+        simTimeMs += deltaMs.coerceAtLeast(0L)
+        val nowMs = simTimeMs
         val agg = aggressiveness.coerceIn(0f, 1f)
 
         if (isTightContainer(bounds)) {
@@ -171,8 +206,7 @@ class NavBarDriftController(
         if (!dwellScheduled) {
             val dwellRange = computeDwellRangeMs(agg)
             val dwellMs = randomInRange(dwellRange)
-            val anchor = resolveInitialDwellAnchor(dwellAnchorMs, nowMs)
-            nextMoveAtMs = anchor + dwellMs
+            nextMoveAtMs = dwellAnchorMs + dwellMs
             dwellScheduled = true
         }
 
@@ -322,15 +356,38 @@ class NavBarDriftController(
         return bestSearch to bestPill
     }
 
+    private fun isPairValidInBounds(
+        searchX: Float,
+        pillX: Float,
+        bounds: NavBarBounds
+    ): Boolean {
+        if (!searchX.isFinite() || !pillX.isFinite()) return false
+        if (isTightContainer(bounds)) {
+            val (sx, px) = symmetricTightCenters(bounds)
+            return abs(searchX - sx) <= BOUNDS_EPS && abs(pillX - px) <= BOUNDS_EPS
+        }
+        val margin = bounds.sideMarginPx.coerceAtLeast(0f)
+        val sw = bounds.searchWidthPx.coerceAtLeast(0f)
+        val pw = bounds.pillWidthPx.coerceAtLeast(0f)
+        val gap = bounds.minGapPx.coerceAtLeast(0f)
+        val travelRoom = computeTravelRoomPx(bounds)
+
+        val searchMin = margin + sw * 0.5f
+        val searchMax = searchMin + travelRoom
+        val pillMax = bounds.containerWidthPx - margin - pw * 0.5f
+        val pillMin = pillMax - travelRoom
+
+        if (searchX < searchMin - BOUNDS_EPS || searchX > searchMax + BOUNDS_EPS) return false
+        if (pillX < pillMin - BOUNDS_EPS || pillX > pillMax + BOUNDS_EPS) return false
+
+        val minCenterDist = (sw + pw) * 0.5f + gap
+        return (pillX - searchX) >= minCenterDist - BOUNDS_EPS
+    }
+
     private fun scheduleNextDwell(aggressiveness: Float, nowMs: Long) {
         val range = computeDwellRangeMs(aggressiveness)
         nextMoveAtMs = nowMs + randomInRange(range)
         dwellScheduled = true
-    }
-
-    private fun resolveInitialDwellAnchor(dwellAnchorMs: Long, nowMs: Long): Long {
-        if (dwellAnchorMs > 0L) return dwellAnchorMs
-        return if (nowMs > CLOCK_EPOCH_JUMP_THRESHOLD_MS) nowMs else 0L
     }
 
     private fun randomInRange(range: LongRange): Long {
@@ -358,6 +415,6 @@ class NavBarDriftController(
 
         private const val MIN_SHIFT_TRAVEL_PX = 1f
         private const val SHIFT_CANDIDATE_ATTEMPTS = 8
-        private const val CLOCK_EPOCH_JUMP_THRESHOLD_MS = 60_000L
+        private const val BOUNDS_EPS = 1e-3f
     }
 }

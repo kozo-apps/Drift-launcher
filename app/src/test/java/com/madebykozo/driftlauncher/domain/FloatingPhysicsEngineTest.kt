@@ -38,7 +38,7 @@ class FloatingPhysicsEngineTest {
             "com.app.eight"
         )
 
-        val initial = engine.syncApps(packages, standardBounds, nowMs = 1_000L)
+        val initial = engine.syncApps(packages, standardBounds)
         assertEquals(FloatingPhysicsEngine.MAX_FLOATING_APPS, initial.size)
         assertEquals(
             listOf(
@@ -65,8 +65,7 @@ class FloatingPhysicsEngineTest {
         val firstOne = initial.first { it.packageName == "com.app.one" }
         val resynced = engine.syncApps(
             listOf("com.app.one", "com.app.new"),
-            standardBounds,
-            nowMs = 1_500L
+            standardBounds
         )
         assertEquals(2, resynced.size)
         val retainedOne = resynced.first { it.packageName == "com.app.one" }
@@ -81,7 +80,7 @@ class FloatingPhysicsEngineTest {
     fun step_maintainsBoundsExclusionZonesGridSnappingAndNonOverlapOnSparseGrid() {
         val engine = FloatingPhysicsEngine(Random(7))
         val packages = (1..6).map { "com.test.app$it" }
-        engine.syncApps(packages, standardBounds, nowMs = 0L)
+        engine.syncApps(packages, standardBounds)
 
         val usage = mapOf(
             "com.test.app1" to 0L,
@@ -92,21 +91,29 @@ class FloatingPhysicsEngineTest {
             "com.test.app6" to 30 * 60_000L
         )
 
-        var nowMs = 0L
-        val dtVariants = floatArrayOf(0.016f, 0.033f, 0.05f, -0.02f, Float.NaN)
         val movedPackages = HashSet<String>()
         val initialCells = engine.currentStates().associate { it.packageName to (it.gridCol to it.gridRow) }
 
+        // Negative deltaMs must safely clamp to 0 without moving or producing NaN
+        val negStates = engine.step(
+            deltaMs = -50L,
+            bounds = standardBounds,
+            aggressiveness = 0.85f,
+            usageMillisByPackage = usage
+        )
+        assertEquals(6, negStates.size)
+        for (state in negStates) {
+            assertFalse(state.isMoving)
+            assertEquals(initialCells[state.packageName], state.gridCol to state.gridRow)
+        }
+
         // Simulate 45 seconds in 50ms steps (900 steps)
         for (i in 0 until 900) {
-            nowMs += 50L
-            val dt = dtVariants[i % dtVariants.size]
             val states = engine.step(
-                dtSeconds = dt,
+                deltaMs = 50L,
                 bounds = standardBounds,
                 aggressiveness = 0.85f,
-                usageMillisByPackage = usage,
-                nowMs = nowMs
+                usageMillisByPackage = usage
             )
 
             assertEquals(6, states.size)
@@ -145,7 +152,7 @@ class FloatingPhysicsEngineTest {
     @Test
     fun step_dwellThenMoveCalmSlowGlideAndSettlesOnTargetCell() {
         val engine = FloatingPhysicsEngine(Random(11))
-        val initial = engine.syncApps(listOf("com.dwell.app"), standardBounds, nowMs = 1_000L).first()
+        val initial = engine.syncApps(listOf("com.dwell.app"), standardBounds).first()
         assertFalse(initial.isMoving)
 
         val agg = 0.5f
@@ -159,11 +166,11 @@ class FloatingPhysicsEngineTest {
         val usageMap = mapOf("com.dwell.app" to usageMs)
 
         // Remains stationary during minimum dwell period
-        var nowMs = 1_000L
-        while (nowMs < 1_000L + expectedDwell.first - 50L) {
-            nowMs += 100L
-            val s = engine.step(0.1f, standardBounds, agg, usageMap, nowMs).first()
-            assertFalse("Should remain stationary during dwell at nowMs=$nowMs", s.isMoving)
+        var elapsedMs = 0L
+        while (elapsedMs < expectedDwell.first - 50L) {
+            elapsedMs += 100L
+            val s = engine.step(100L, standardBounds, agg, usageMap).first()
+            assertFalse("Should remain stationary during dwell at elapsedMs=$elapsedMs", s.isMoving)
             assertEquals(initial.gridCol, s.gridCol)
             assertEquals(initial.gridRow, s.gridRow)
             assertEquals(initial.currentX, s.currentX, 1e-4f)
@@ -173,11 +180,11 @@ class FloatingPhysicsEngineTest {
         // Advance until transition begins
         var moveStartMs = -1L
         var movingState = initial
-        while (nowMs <= 1_000L + expectedDwell.last + 200L) {
-            nowMs += 20L
-            val s = engine.step(0.02f, standardBounds, agg, usageMap, nowMs).first()
+        while (elapsedMs <= expectedDwell.last + 200L) {
+            elapsedMs += 20L
+            val s = engine.step(20L, standardBounds, agg, usageMap).first()
             if (s.isMoving) {
-                moveStartMs = nowMs
+                moveStartMs = elapsedMs
                 movingState = s
                 break
             }
@@ -192,8 +199,8 @@ class FloatingPhysicsEngineTest {
         val targetY = standardBounds.cellTopLeftY(movingState.gridRow)
 
         // Mid-transition should smoothly ease through exact midpoint
-        val midMs = moveStartMs + expectedDuration / 2L
-        val midState = engine.step(0.016f, standardBounds, agg, usageMap, midMs).first()
+        val halfDuration = expectedDuration / 2L
+        val midState = engine.step(halfDuration, standardBounds, agg, usageMap).first()
         assertTrue("Expected isMoving=true mid-transition", midState.isMoving)
         val expectedMidX = (initial.currentX + targetX) * 0.5f
         val expectedMidY = (initial.currentY + targetY) * 0.5f
@@ -201,8 +208,8 @@ class FloatingPhysicsEngineTest {
         assertEquals(expectedMidY, midState.currentY, 5f)
 
         // Upon completion, snaps cleanly to target cell and becomes stationary
-        val endMs = moveStartMs + expectedDuration + 10L
-        val endState = engine.step(0.016f, standardBounds, agg, usageMap, endMs).first()
+        val remainingDuration = (expectedDuration - halfDuration) + 10L
+        val endState = engine.step(remainingDuration, standardBounds, agg, usageMap).first()
         assertFalse("Expected isMoving=false after transition completes", endState.isMoving)
         assertEquals(targetX, endState.currentX, 1e-4f)
         assertEquals(targetY, endState.currentY, 1e-4f)
@@ -307,7 +314,8 @@ class FloatingPhysicsEngineTest {
     @Test
     fun onPointerTouch_nonEvadingAppTriggersShakeAndReturnsFalse() {
         val engine = FloatingPhysicsEngine(Random(5))
-        val initial = engine.syncApps(listOf("com.calm.app"), standardBounds, nowMs = 1_000L).first()
+        val initial = engine.syncApps(listOf("com.calm.app"), standardBounds).first()
+        engine.step(1_000L, standardBounds, 0.2f, mapOf("com.calm.app" to 2 * 60_000L))
 
         val evaded = engine.onPointerTouch(
             packageName = "com.calm.app",
@@ -315,22 +323,33 @@ class FloatingPhysicsEngineTest {
             pointerY = initial.currentY + standardBounds.iconSizePx * 0.5f,
             bounds = standardBounds,
             aggressiveness = 0.2f,
-            usageMillis = 2 * 60_000L,
-            nowMs = 5_000L
+            usageMillis = 2 * 60_000L
         )
 
         assertFalse(evaded)
         val after = engine.currentStates().first()
-        assertEquals(5_000L, after.shakeTrigger)
+        assertEquals(1_000L, after.shakeTrigger)
         assertFalse(after.isMoving)
         assertEquals(initial.gridCol, after.gridCol)
         assertEquals(initial.gridRow, after.gridRow)
+
+        // Repeated touch at same simTime still advances shakeTrigger monotonically
+        val evadedAgain = engine.onPointerTouch(
+            packageName = "com.calm.app",
+            pointerX = initial.currentX + standardBounds.iconSizePx * 0.5f,
+            pointerY = initial.currentY + standardBounds.iconSizePx * 0.5f,
+            bounds = standardBounds,
+            aggressiveness = 0.2f,
+            usageMillis = 2 * 60_000L
+        )
+        assertFalse(evadedAgain)
+        assertTrue(engine.currentStates().first().shakeTrigger > after.shakeTrigger)
     }
 
     @Test
     fun onPointerTouch_evadesFarAwayEnforcesCooldownReachabilityCapAndReset() {
         val engine = FloatingPhysicsEngine(Random(123))
-        engine.syncApps(listOf("com.sticky.app"), standardBounds, nowMs = 1_000L)
+        engine.syncApps(listOf("com.sticky.app"), standardBounds)
 
         assertTrue(
             "Evade transition should be calm yet noticeable (500..1000ms)",
@@ -342,8 +361,8 @@ class FloatingPhysicsEngineTest {
         )
 
         val highUsageMs = 45 * 60_000L
+        val usageMap = mapOf("com.sticky.app" to highUsageMs)
         val halfIcon = standardBounds.iconSizePx * 0.5f
-        var nowMs = 1_000L
 
         for (attempt in 1..FloatingPhysicsEngine.MAX_CONSECUTIVE_EVADES) {
             val before = engine.currentStates().first()
@@ -357,8 +376,7 @@ class FloatingPhysicsEngineTest {
                 pointerY = pointerY,
                 bounds = standardBounds,
                 aggressiveness = 0.8f,
-                usageMillis = highUsageMs,
-                nowMs = nowMs
+                usageMillis = highUsageMs
             )
 
             assertTrue("Attempt $attempt should evade", evaded)
@@ -367,24 +385,24 @@ class FloatingPhysicsEngineTest {
             assertEquals(FloatingPhysicsEngine.EVADE_COOLDOWN_MS, rightAfter.evasionCooldownMs)
 
             // Touching during cooldown must NOT evade
+            engine.step(150L, standardBounds, 0.8f, usageMap)
             val duringCooldown = engine.onPointerTouch(
                 packageName = "com.sticky.app",
                 pointerX = pointerX,
                 pointerY = pointerY,
                 bounds = standardBounds,
                 aggressiveness = 0.8f,
-                usageMillis = highUsageMs,
-                nowMs = nowMs + 150L
+                usageMillis = highUsageMs
             )
             assertFalse("Should respect evade cooldown", duringCooldown)
 
-            // Step through the calm evasive hop to land on the new grid cell
+            // Step through the remainder of the calm evasive hop to land on the new grid cell
+            val landStepMs = (FloatingPhysicsEngine.EVADE_TRANSITION_DURATION_MS - 150L) + 10L
             val landed = engine.step(
-                dtSeconds = 0.016f,
+                deltaMs = landStepMs,
                 bounds = standardBounds,
                 aggressiveness = 0.8f,
-                usageMillisByPackage = mapOf("com.sticky.app" to highUsageMs),
-                nowMs = nowMs + FloatingPhysicsEngine.EVADE_TRANSITION_DURATION_MS + 10L
+                usageMillisByPackage = usageMap
             ).first()
 
             assertFalse("Evade transition should finish cleanly", landed.isMoving)
@@ -398,8 +416,9 @@ class FloatingPhysicsEngineTest {
                 afterDist > beforeDist + standardBounds.iconSizePx * 0.75f
             )
 
-            // Advance past cooldown for the next touch attempt
-            nowMs += FloatingPhysicsEngine.EVADE_COOLDOWN_MS + 50L
+            // Advance past remaining cooldown for the next touch attempt
+            val remainingCooldownMs = landed.evasionCooldownMs + 50L
+            engine.step(remainingCooldownMs, standardBounds, 0.8f, usageMap)
         }
 
         // Fourth attempt within EVADE_WINDOW_MS must allow user to catch the app
@@ -410,14 +429,13 @@ class FloatingPhysicsEngineTest {
             pointerY = caughtBefore.currentY + halfIcon,
             bounds = standardBounds,
             aggressiveness = 0.8f,
-            usageMillis = highUsageMs,
-            nowMs = nowMs
+            usageMillis = highUsageMs
         )
         assertFalse("Should be catchable after max consecutive evades", fourthEvaded)
-        assertEquals(nowMs, engine.currentStates().first().shakeTrigger)
+        assertTrue(engine.currentStates().first().shakeTrigger > caughtBefore.shakeTrigger)
 
         // After EVADE_WINDOW_MS elapses, evasive behavior resets
-        val afterWindowMs = nowMs + FloatingPhysicsEngine.EVADE_WINDOW_MS + 100L
+        engine.step(FloatingPhysicsEngine.EVADE_WINDOW_MS + 100L, standardBounds, 0.8f, usageMap)
         val beforeReset = engine.currentStates().first()
         val evadedAfterReset = engine.onPointerTouch(
             packageName = "com.sticky.app",
@@ -425,8 +443,7 @@ class FloatingPhysicsEngineTest {
             pointerY = beforeReset.currentY + halfIcon,
             bounds = standardBounds,
             aggressiveness = 0.8f,
-            usageMillis = highUsageMs,
-            nowMs = afterWindowMs
+            usageMillis = highUsageMs
         )
         assertTrue("Should evade again after evade window resets", evadedAfterReset)
     }
@@ -434,26 +451,26 @@ class FloatingPhysicsEngineTest {
     @Test
     fun setHeld_freezesPositionPreventsHopsAndEvadesAndSettlesCleanlyOnRelease() {
         val engine = FloatingPhysicsEngine(Random(33))
-        val initial = engine.syncApps(listOf("com.held.app"), standardBounds, nowMs = 0L).first()
+        val initial = engine.syncApps(listOf("com.held.app"), standardBounds).first()
         val usageMap = mapOf("com.held.app" to 90 * 60_000L)
 
         // Advance until the app begins moving so we can also test mid-hop hold interruption
-        var nowMs = 0L
+        var elapsedMs = 0L
         var midHop = initial
-        while (nowMs < 15_000L) {
-            nowMs += 25L
-            val state = engine.step(0.025f, standardBounds, 0.9f, usageMap, nowMs).first()
+        while (elapsedMs < 15_000L) {
+            elapsedMs += 25L
+            val state = engine.step(25L, standardBounds, 0.9f, usageMap).first()
             if (state.isMoving) {
                 // Step partway into the slow 2.2s glide
-                nowMs += 400L
-                midHop = engine.step(0.4f, standardBounds, 0.9f, usageMap, nowMs).first()
+                elapsedMs += 400L
+                midHop = engine.step(400L, standardBounds, 0.9f, usageMap).first()
                 break
             }
         }
         assertTrue("Expected app to be mid-hop before holding", midHop.isMoving)
 
         // Hold the app: immediately pauses movement and freezes coordinates
-        val heldState = engine.setHeld("com.held.app", held = true, nowMs = nowMs).first()
+        val heldState = engine.setHeld("com.held.app", held = true).first()
         assertTrue(heldState.isHeld)
         assertFalse(heldState.isMoving)
         assertEquals(midHop.currentX, heldState.currentX, 1e-4f)
@@ -461,8 +478,7 @@ class FloatingPhysicsEngineTest {
 
         // Step for 20 seconds while held: position and cell remain completely frozen
         repeat(200) {
-            nowMs += 100L
-            val s = engine.step(0.1f, standardBounds, 1.0f, usageMap, nowMs).first()
+            val s = engine.step(100L, standardBounds, 1.0f, usageMap).first()
             assertTrue(s.isHeld)
             assertFalse(s.isMoving)
             assertEquals(heldState.currentX, s.currentX, 1e-4f)
@@ -478,13 +494,12 @@ class FloatingPhysicsEngineTest {
             pointerY = heldState.currentY + standardBounds.iconSizePx * 0.5f,
             bounds = standardBounds,
             aggressiveness = 1.0f,
-            usageMillis = 90 * 60_000L,
-            nowMs = nowMs
+            usageMillis = 90 * 60_000L
         )
         assertFalse("Held app must not evade", evadedWhileHeld)
 
         // Release: snaps cleanly onto its anchor grid cell and does NOT immediately hop
-        val released = engine.setHeld("com.held.app", held = false, nowMs = nowMs).first()
+        val released = engine.setHeld("com.held.app", held = false).first()
         assertFalse(released.isHeld)
         assertFalse(released.isMoving)
         assertAlignedToGridCell(
@@ -495,10 +510,189 @@ class FloatingPhysicsEngineTest {
             standardBounds
         )
 
-        val rightAfterRelease = engine.step(0.016f, standardBounds, 1.0f, usageMap, nowMs + 50L).first()
+        val rightAfterRelease = engine.step(50L, standardBounds, 1.0f, usageMap).first()
         assertFalse("Released app must dwell before hopping again", rightAfterRelease.isMoving)
         assertEquals(released.gridCol, rightAfterRelease.gridCol)
         assertEquals(released.gridRow, rightAfterRelease.gridRow)
+    }
+
+    @Test
+    fun step_whilePausedDuringDwellFreezesTimerAndCoordinatesWithZeroCatchUpJumpOnResume() {
+        val engine = FloatingPhysicsEngine(Random(71))
+        val initial = engine.syncApps(listOf("com.pause.dwell"), standardBounds).first()
+        val agg = 0.5f
+        val usageMs = 0L
+        val usageMap = mapOf("com.pause.dwell" to usageMs)
+        val expectedDwell = engine.computeDwellRangeMs(agg, usageMs)
+
+        // Advance partway through the dwell (well below min dwell)
+        var unpausedElapsedMs = 0L
+        repeat(20) {
+            unpausedElapsedMs += 50L
+            val s = engine.step(50L, standardBounds, agg, usageMap).first()
+            assertFalse(s.isMoving)
+        }
+
+        // Pause via setPaused(true) and step for 2 full simulated minutes
+        assertFalse(engine.isPaused())
+        engine.setPaused(true)
+        assertTrue(engine.isPaused())
+
+        repeat(200) {
+            val s = engine.step(500L, standardBounds, agg, usageMap).first()
+            assertFalse("Must stay stationary while paused", s.isMoving)
+            assertEquals(initial.gridCol, s.gridCol)
+            assertEquals(initial.gridRow, s.gridRow)
+            assertEquals(initial.currentX, s.currentX, 1e-4f)
+            assertEquals(initial.currentY, s.currentY, 1e-4f)
+        }
+
+        // Also test explicit isPaused = true override even when flag is false
+        engine.setPaused(false)
+        assertFalse(engine.isPaused())
+        val explicitPaused = engine.step(
+            deltaMs = 60_000L,
+            bounds = standardBounds,
+            aggressiveness = agg,
+            usageMillisByPackage = usageMap,
+            isPaused = true
+        ).first()
+        assertFalse(explicitPaused.isMoving)
+        assertEquals(initial.currentX, explicitPaused.currentX, 1e-4f)
+        assertEquals(initial.currentY, explicitPaused.currentY, 1e-4f)
+
+        // Resume: first frame (deltaMs = 0) and next 50ms must NOT trigger an instant catch-up jump
+        val resumeZero = engine.step(0L, standardBounds, agg, usageMap).first()
+        assertFalse("Resuming after long pause must not catch-up jump", resumeZero.isMoving)
+        assertEquals(initial.gridCol, resumeZero.gridCol)
+        assertEquals(initial.gridRow, resumeZero.gridRow)
+
+        // Step until dwell naturally expires and verify total unpaused time matches expected dwell range
+        var startedAtUnpausedMs = -1L
+        while (unpausedElapsedMs <= expectedDwell.last + 200L) {
+            unpausedElapsedMs += 50L
+            val s = engine.step(50L, standardBounds, agg, usageMap).first()
+            if (s.isMoving) {
+                startedAtUnpausedMs = unpausedElapsedMs
+                break
+            }
+        }
+        assertTrue(
+            "Dwell timer should have remained completely frozen during pause (startedAt=$startedAtUnpausedMs, expected=$expectedDwell)",
+            startedAtUnpausedMs in expectedDwell.first..(expectedDwell.last + 50L)
+        )
+    }
+
+    @Test
+    fun step_whilePausedMidTransitionFreezesProgressAndCooldownAndResumesSmoothly() {
+        val engine = FloatingPhysicsEngine(Random(99))
+        engine.syncApps(listOf("com.pause.glide"), standardBounds)
+        val agg = 0.8f
+        val usageMs = 60 * 60_000L
+        val usageMap = mapOf("com.pause.glide" to usageMs)
+        val transitionDuration = engine.computeTransitionDurationMs(agg, usageMs)
+
+        // Advance until a slow glide begins, then advance 700ms into the glide
+        var started = false
+        var guard = 0
+        while (!started && guard < 400) {
+            guard++
+            started = engine.step(50L, standardBounds, agg, usageMap).first().isMoving
+        }
+        assertTrue("Expected app to start gliding", started)
+
+        val beforePause = engine.step(700L, standardBounds, agg, usageMap).first()
+        assertTrue("Expected app to be mid-transition before pause", beforePause.isMoving)
+        val targetX = standardBounds.cellTopLeftX(beforePause.gridCol)
+        val targetY = standardBounds.cellTopLeftY(beforePause.gridRow)
+        assertTrue(
+            "Should still be partway to target before pause",
+            hypot(targetX - beforePause.currentX, targetY - beforePause.currentY) > 10f
+        )
+
+        // Pause for 90 simulated seconds (far longer than 2200ms glide)
+        engine.setPaused(true)
+        repeat(90) {
+            val frozen = engine.step(1_000L, standardBounds, agg, usageMap).first()
+            assertTrue("In-flight transition flag must stay frozen during pause", frozen.isMoving)
+            assertEquals(beforePause.gridCol, frozen.gridCol)
+            assertEquals(beforePause.gridRow, frozen.gridRow)
+            assertEquals(beforePause.currentX, frozen.currentX, 1e-4f)
+            assertEquals(beforePause.currentY, frozen.currentY, 1e-4f)
+        }
+
+        // Resume with deltaMs = 0L: zero catch-up jump!
+        engine.setPaused(false)
+        val resumedZero = engine.step(0L, standardBounds, agg, usageMap).first()
+        assertTrue(resumedZero.isMoving)
+        assertEquals(beforePause.currentX, resumedZero.currentX, 1e-4f)
+        assertEquals(beforePause.currentY, resumedZero.currentY, 1e-4f)
+
+        // Next 50ms frame advances smoothly from the exact frozen midpoint, NOT snapping to target
+        val resumedNext = engine.step(50L, standardBounds, agg, usageMap).first()
+        assertTrue("Should still be gliding 50ms after resume", resumedNext.isMoving)
+        assertTrue(
+            "Should remain well short of target 50ms after resume",
+            hypot(targetX - resumedNext.currentX, targetY - resumedNext.currentY) > 5f
+        )
+
+        // Remaining glide duration finishes cleanly on the exact target cell
+        val remainingMs = (transitionDuration - 750L) + 20L
+        val landed = engine.step(remainingMs, standardBounds, agg, usageMap).first()
+        assertFalse("Should complete glide after remaining unpaused duration", landed.isMoving)
+        assertEquals(targetX, landed.currentX, 1e-4f)
+        assertEquals(targetY, landed.currentY, 1e-4f)
+    }
+
+    @Test
+    fun syncApps_repeatedWithSameAppsAndBoundsPreservesExactPositionsInFlightProgressAndDwellTimers() {
+        val packages = listOf("com.sync.one", "com.sync.two", "com.sync.three", "com.sync.four")
+        val usageMap = mapOf(
+            "com.sync.one" to 10 * 60_000L,
+            "com.sync.two" to 45 * 60_000L,
+            "com.sync.three" to 90 * 60_000L,
+            "com.sync.four" to 0L
+        )
+
+        val engineWithResyncs = FloatingPhysicsEngine(Random(2026))
+        val referenceEngine = FloatingPhysicsEngine(Random(2026))
+
+        engineWithResyncs.syncApps(packages, standardBounds)
+        referenceEngine.syncApps(packages, standardBounds)
+
+        // Step both through dwell and mid-transitions while repeatedly calling syncApps on engineWithResyncs
+        var sawMovingResync = false
+        for (tick in 0 until 300) {
+            val actual = engineWithResyncs.step(50L, standardBounds, 0.85f, usageMap)
+            val expected = referenceEngine.step(50L, standardBounds, 0.85f, usageMap)
+
+            if (tick % 7 == 0) {
+                val resynced = engineWithResyncs.syncApps(packages, standardBounds)
+                if (resynced.any { it.isMoving }) {
+                    sawMovingResync = true
+                }
+                assertStatesIdentical(expected, resynced)
+            }
+            assertStatesIdentical(expected, actual)
+        }
+
+        assertTrue("Expected repeated syncApps to occur during active transitions as well as dwell", sawMovingResync)
+    }
+
+    private fun assertStatesIdentical(expected: List<GridAppState>, actual: List<GridAppState>) {
+        assertEquals(expected.size, actual.size)
+        for (i in expected.indices) {
+            val e = expected[i]
+            val a = actual[i]
+            assertEquals(e.packageName, a.packageName)
+            assertEquals(e.gridCol, a.gridCol)
+            assertEquals(e.gridRow, a.gridRow)
+            assertEquals(e.currentX, a.currentX, 1e-4f)
+            assertEquals(e.currentY, a.currentY, 1e-4f)
+            assertEquals(e.isMoving, a.isMoving)
+            assertEquals(e.isHeld, a.isHeld)
+            assertEquals(e.evasionCooldownMs, a.evasionCooldownMs)
+        }
     }
 
     private fun assertAlignedToGridCell(

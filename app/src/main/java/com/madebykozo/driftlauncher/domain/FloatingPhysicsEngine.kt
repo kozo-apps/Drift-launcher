@@ -111,16 +111,19 @@ class FloatingPhysicsEngine(
 ) {
     private val bodies = LinkedHashMap<String, GridAppBody>()
     private var lastBounds: ArenaBounds? = null
-    private var lastKnownNowMs: Long = 0L
+    private var simTimeMs: Long = 0L
+    private var paused: Boolean = false
+
+    fun setPaused(paused: Boolean) {
+        this.paused = paused
+    }
+
+    fun isPaused(): Boolean = paused
 
     fun syncApps(
         packageNames: List<String>,
-        bounds: ArenaBounds,
-        nowMs: Long = 0L
+        bounds: ArenaBounds
     ): List<GridAppState> {
-        lastBounds = bounds
-        if (nowMs > 0L) lastKnownNowMs = nowMs
-
         val targetPackages = packageNames
             .asSequence()
             .filter { it.isNotBlank() }
@@ -128,11 +131,18 @@ class FloatingPhysicsEngine(
             .take(MAX_FLOATING_APPS)
             .toList()
 
+        // Fast-path: identical package order and identical bounds preserve every body untouched.
+        if (bounds == lastBounds && hasExactPackageOrder(targetPackages)) {
+            return currentStates()
+        }
+
+        lastBounds = bounds
         val validCells = enumerateValidCells(bounds)
         val retained = LinkedHashMap<String, GridAppBody>(targetPackages.size)
         val occupiedCells = ArrayList<Pair<Int, Int>>(targetPackages.size)
 
-        // Retain existing apps whose anchor cell is still valid and non-overlapping.
+        // Retain existing apps whose anchor cell is still valid and non-overlapping,
+        // preserving exact positions, in-flight transition progress, cooldowns, and dwell timers.
         for (pkg in targetPackages) {
             val existing = bodies[pkg] ?: continue
             if (bounds.isCellValid(existing.gridCol, existing.gridRow) &&
@@ -189,7 +199,7 @@ class FloatingPhysicsEngine(
                     existing.isMoving = false
                     existing.interruptedMidHop = false
                     existing.dwellScheduled = false
-                    existing.dwellAnchorMs = nowMs
+                    existing.dwellAnchorMs = simTimeMs
                     existing
                 } else {
                     GridAppBody(
@@ -202,7 +212,7 @@ class FloatingPhysicsEngine(
                         startY = spawnY,
                         targetX = spawnX,
                         targetY = spawnY,
-                        dwellAnchorMs = nowMs
+                        dwellAnchorMs = simTimeMs
                     )
                 }
                 ordered[pkg] = body
@@ -215,14 +225,8 @@ class FloatingPhysicsEngine(
         return currentStates()
     }
 
-    fun setHeld(packageName: String, held: Boolean, nowMs: Long = 0L): List<GridAppState> {
+    fun setHeld(packageName: String, held: Boolean): List<GridAppState> {
         val body = bodies[packageName] ?: return currentStates()
-        val effectiveNowMs = if (nowMs > 0L) {
-            lastKnownNowMs = nowMs
-            nowMs
-        } else {
-            lastKnownNowMs
-        }
 
         if (held) {
             if (body.isMoving) {
@@ -231,7 +235,7 @@ class FloatingPhysicsEngine(
             }
             body.isHeld = true
             body.dwellScheduled = false
-            body.dwellAnchorMs = effectiveNowMs
+            body.dwellAnchorMs = simTimeMs
         } else if (body.isHeld) {
             body.isHeld = false
             val bounds = lastBounds
@@ -253,7 +257,7 @@ class FloatingPhysicsEngine(
             body.interruptedMidHop = false
             body.isMoving = false
             body.dwellScheduled = false
-            body.dwellAnchorMs = effectiveNowMs
+            body.dwellAnchorMs = simTimeMs
         }
 
         return currentStates()
@@ -299,19 +303,21 @@ class FloatingPhysicsEngine(
     }
 
     fun step(
-        dtSeconds: Float,
+        deltaMs: Long,
         bounds: ArenaBounds,
         aggressiveness: Float,
         usageMillisByPackage: Map<String, Long>,
-        nowMs: Long
+        isPaused: Boolean = this.paused
     ): List<GridAppState> {
         lastBounds = bounds
-        if (nowMs > 0L) lastKnownNowMs = nowMs
         if (bodies.isEmpty()) return emptyList()
+        if (isPaused) {
+            // Completely freeze simulation clock, coordinates, dwell timers, cooldowns, and in-flight hops.
+            return currentStates()
+        }
 
-        // Sanitize dtSeconds (kept in API contract; transitions are driven deterministically by nowMs).
-        @Suppress("UNUSED_VARIABLE")
-        val safeDt = if (dtSeconds.isFinite()) dtSeconds.coerceAtLeast(0f) else 0f
+        simTimeMs += deltaMs.coerceAtLeast(0L)
+        val nowMs = simTimeMs
         val agg = aggressiveness.coerceIn(0f, 1f)
         val validCells = enumerateValidCells(bounds)
 
@@ -360,8 +366,7 @@ class FloatingPhysicsEngine(
                 if (!body.dwellScheduled) {
                     val dwellRange = computeDwellRangeMs(agg, usageMs)
                     val dwellMs = randomInRange(dwellRange)
-                    val anchor = resolveInitialDwellAnchor(body.dwellAnchorMs, nowMs)
-                    body.nextMoveAtMs = anchor + dwellMs
+                    body.nextMoveAtMs = body.dwellAnchorMs + dwellMs
                     body.dwellScheduled = true
                 }
 
@@ -406,28 +411,27 @@ class FloatingPhysicsEngine(
         pointerY: Float,
         bounds: ArenaBounds,
         aggressiveness: Float,
-        usageMillis: Long,
-        nowMs: Long
+        usageMillis: Long
     ): Boolean {
         lastBounds = bounds
-        if (nowMs > 0L) lastKnownNowMs = nowMs
+        val nowMs = simTimeMs
 
         val body = bodies[packageName] ?: return false
         body.evasionCooldownMs = (body.evadeCooldownUntilMs - nowMs).coerceAtLeast(0L)
 
         if (body.isHeld) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
         val agg = aggressiveness.coerceIn(0f, 1f)
         if (!shouldEvade(agg, usageMillis)) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
         if (nowMs < body.evadeCooldownUntilMs) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
@@ -439,13 +443,13 @@ class FloatingPhysicsEngine(
         }
 
         if (effectiveEvadeCount >= MAX_CONSECUTIVE_EVADES) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
         val evadeProbability = computeEvadeProbability(agg, usageMillis)
         if (evadeProbability < 1f && random.nextFloat() >= evadeProbability) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
@@ -464,7 +468,7 @@ class FloatingPhysicsEngine(
         )
 
         if (destination == null) {
-            body.shakeTrigger = nowMs
+            body.shakeTrigger = nextShakeTrigger(body, nowMs)
             return false
         }
 
@@ -487,18 +491,23 @@ class FloatingPhysicsEngine(
 
     fun currentStates(): List<GridAppState> = bodies.values.map { it.toState() }
 
+    private fun hasExactPackageOrder(targetPackages: List<String>): Boolean {
+        if (targetPackages.size != bodies.size) return false
+        val iter = bodies.keys.iterator()
+        for (pkg in targetPackages) {
+            if (!iter.hasNext() || iter.next() != pkg) return false
+        }
+        return true
+    }
+
+    private fun nextShakeTrigger(body: GridAppBody, nowMs: Long): Long =
+        max(nowMs, body.shakeTrigger + 1L)
+
     private fun computeIntensity(aggressiveness: Float, usageMillis: Long): Float {
         val agg = aggressiveness.coerceIn(0f, 1f)
         val usageMinutes = usageMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
         val usageNorm = usageMinutes / (usageMinutes + USAGE_HALF_SATURATION_MINUTES)
         return (AGGRESSIVENESS_WEIGHT * agg + USAGE_WEIGHT * usageNorm).coerceIn(0f, 1f)
-    }
-
-    private fun resolveInitialDwellAnchor(dwellAnchorMs: Long, nowMs: Long): Long {
-        if (dwellAnchorMs > 0L) return dwellAnchorMs
-        // If spawned with default nowMs = 0L and stepped against a large monotonic wall/uptime clock,
-        // anchor dwell from the first observed clock timestamp so icons dwell before hopping.
-        return if (nowMs > CLOCK_EPOCH_JUMP_THRESHOLD_MS) nowMs else 0L
     }
 
     private fun scheduleNextDwell(
@@ -854,10 +863,10 @@ class FloatingPhysicsEngine(
 
     private fun isTopLeftInsideBounds(x: Float, y: Float, bounds: ArenaBounds): Boolean {
         if (!x.isFinite() || !y.isFinite()) return false
-        return x >= bounds.paddingPx &&
-            x + bounds.iconSizePx <= bounds.widthPx - bounds.paddingPx &&
-            y >= bounds.topExclusionPx + bounds.paddingPx &&
-            y + bounds.iconSizePx <= bounds.heightPx - bounds.bottomExclusionPx - bounds.paddingPx
+        return x >= bounds.paddingPx - BOUNDS_EPS &&
+            x + bounds.iconSizePx <= bounds.widthPx - bounds.paddingPx + BOUNDS_EPS &&
+            y >= bounds.topExclusionPx + bounds.paddingPx - BOUNDS_EPS &&
+            y + bounds.iconSizePx <= bounds.heightPx - bounds.bottomExclusionPx - bounds.paddingPx + BOUNDS_EPS
     }
 
     private fun minCenterSeparationPx(bounds: ArenaBounds): Float =
@@ -931,10 +940,10 @@ class FloatingPhysicsEngine(
         private const val MIN_HOP_CELLS = 1
         private const val MAX_HOP_CELLS = 5
         private const val HOP_RADIUS_EPS = 1e-3f
+        private const val BOUNDS_EPS = 1e-3f
 
         private const val SPAWN_PREFERRED_SEPARATION_MULTIPLIER = 1.45f
         private const val BOXED_RETRY_DWELL_MS = 500L
-        private const val CLOCK_EPOCH_JUMP_THRESHOLD_MS = 60_000L
         private const val TRAJECTORY_SAMPLE_STEPS = 24
     }
 }

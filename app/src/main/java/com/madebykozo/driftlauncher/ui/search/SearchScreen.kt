@@ -88,6 +88,7 @@ import com.madebykozo.driftlauncher.model.HomePinResult
 import com.madebykozo.driftlauncher.model.SearchMode
 import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -110,6 +111,7 @@ private const val IME_RECONCILE_DURATION_MS = 220
 private const val IME_SETTLE_DEBOUNCE_MS = 180L
 private const val IME_MIN_CACHED_DP = 180
 private const val IME_MAX_CACHED_DP = 480
+private const val IME_DEADBAND_PX = 2f
 private const val FEEDBACK_DURATION_MS = 2000L
 private const val HOLD_START_DELAY_MS = 80L
 private const val HOLD_TOGGLE_MS = 580L
@@ -131,6 +133,7 @@ fun SearchScreen(
     homeAppPositions: Map<String, Offset>,
     searchQuery: String,
     cachedImeHeightDp: Int,
+    cachedImeHeightPx: Int,
     monochromeIcons: Boolean,
     isSearchRiseSettled: Boolean,
     sharedRotationDegrees: Float,
@@ -141,7 +144,7 @@ fun SearchScreen(
     onUninstallApp: (AppInfo) -> Unit,
     onToggleHomeApp: (AppInfo) -> HomePinResult,
     onTouchWarpChanged: (position: Offset?, intensity: Float) -> Unit,
-    onCloseTransitionFinished: () -> Unit,
+    onSearchCloseAnimationFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -150,7 +153,7 @@ fun SearchScreen(
     val maxRadiusPx = with(density) { SearchWavyMotion.MAX_RADIUS_DP.dp.toPx() }
     val latestHaptics by rememberUpdatedState(haptics)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
-    val latestOnCloseTransitionFinished by rememberUpdatedState(onCloseTransitionFinished)
+    val latestOnSearchCloseAnimationFinished by rememberUpdatedState(onSearchCloseAnimationFinished)
 
     val isUninstallMode = searchMode == SearchMode.UNINSTALL
     val isDarkSurface = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -164,8 +167,9 @@ fun SearchScreen(
         label = "search_icon_container_color"
     )
 
-    // Snapshot initial Home positions while always preferring live homeAppPositions (e.g. newly added Home apps).
-    val initialHomePositions = remember { homeAppPositions.toMap() }
+    // Snapshot frozen pre-open Home coordinates on mount; fall back to latestHomeAppPositions for newly pinned apps.
+    val capturedHomePositions = remember { homeAppPositions.toMap() }
+    val latestHomeAppPositions by rememberUpdatedState(homeAppPositions)
     val transitionProgress = remember { Animatable(0f) }
     var isOpenSettled by remember { mutableStateOf(false) }
 
@@ -325,9 +329,9 @@ fun SearchScreen(
     ) {
         val maxHeightPx = with(density) { maxHeight.toPx() }
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
-        val realImeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
+        val liveImeBottomPx = WindowInsets.ime.getBottom(density)
         val imeOpenThresholdPx = navBarBottomPx + with(density) { 80.dp.toPx() }
-        val isRealImeVisible = realImeBottomPx > imeOpenThresholdPx
+        val isRealImeVisible = liveImeBottomPx > imeOpenThresholdPx
 
         var hasRealImeShownDuringSession by remember { mutableStateOf(false) }
         var hasRealImeSettled by remember { mutableStateOf(false) }
@@ -343,37 +347,63 @@ fun SearchScreen(
             }
         }
 
-        LaunchedEffect(isSearchOpen, isRealImeVisible, realImeBottomPx) {
+        LaunchedEffect(isSearchOpen, isRealImeVisible, liveImeBottomPx) {
             if (isSearchOpen && isRealImeVisible) {
+                hasRealImeSettled = false
                 delay(IME_SETTLE_DEBOUNCE_MS)
                 hasRealImeSettled = true
             }
         }
 
-        // Unified bottom clearance matching MorphingActionBar so the centered cluster targets its exact final Y
-        // on frame 1 of Search opening with zero jump when the keyboard rises.
-        val predictedImePx = with(density) {
+        // Pixel-accurate bottom clearance matching MorphingActionBar (same 0.62f clamp & <= 2px deadband)
+        // so the centered cluster targets its exact final Y on frame 1 with zero post-keyboard micro-nudge.
+        val maxImeHeightPx = (maxHeightPx * 0.62f).coerceAtLeast(navBarBottomPx)
+        val fallbackImePx = with(density) {
             cachedImeHeightDp.coerceIn(IME_MIN_CACHED_DP, IME_MAX_CACHED_DP).dp.toPx()
-        }.coerceAtMost((maxHeightPx * 0.50f).coerceAtLeast(navBarBottomPx))
+        }
+        val predictedImePx = (
+            if (cachedImeHeightPx > 0) cachedImeHeightPx.toFloat() else fallbackImePx
+        ).coerceIn(navBarBottomPx, maxImeHeightPx)
 
         val reconciledImeAnim = remember { Animatable(predictedImePx) }
-        var closingAnchorImePx by remember { mutableFloatStateOf(predictedImePx) }
+        var activeTargetImePx by remember { mutableFloatStateOf(predictedImePx) }
 
-        val targetImeHeightPx = when {
-            !isSearchOpen -> closingAnchorImePx
-            isRealImeVisible -> {
-                val clampedReal = realImeBottomPx.coerceAtMost(maxHeightPx * 0.62f)
-                if (hasRealImeSettled) clampedReal else maxOf(predictedImePx, clampedReal)
+        val clampedLiveImePx = liveImeBottomPx.toFloat().coerceIn(navBarBottomPx, maxImeHeightPx)
+
+        LaunchedEffect(
+            isSearchOpen,
+            isRealImeVisible,
+            hasRealImeShownDuringSession,
+            hasRealImeSettled,
+            clampedLiveImePx,
+            predictedImePx,
+            navBarBottomPx
+        ) {
+            if (!isSearchOpen) return@LaunchedEffect
+
+            val candidateTargetPx = when {
+                isRealImeVisible -> {
+                    if (hasRealImeSettled) {
+                        clampedLiveImePx
+                    } else if (clampedLiveImePx > activeTargetImePx + IME_DEADBAND_PX) {
+                        clampedLiveImePx
+                    } else {
+                        activeTargetImePx
+                    }
+                }
+                hasRealImeShownDuringSession -> navBarBottomPx
+                else -> predictedImePx
             }
-            hasRealImeShownDuringSession -> navBarBottomPx
-            else -> predictedImePx
+
+            if (abs(candidateTargetPx - activeTargetImePx) > IME_DEADBAND_PX) {
+                activeTargetImePx = candidateTargetPx
+            }
         }
 
-        LaunchedEffect(isSearchOpen, targetImeHeightPx) {
-            if (isSearchOpen) {
-                closingAnchorImePx = targetImeHeightPx
+        LaunchedEffect(isSearchOpen, activeTargetImePx) {
+            if (isSearchOpen && abs(reconciledImeAnim.value - activeTargetImePx) > 0.5f) {
                 reconciledImeAnim.animateTo(
-                    targetValue = targetImeHeightPx,
+                    targetValue = activeTargetImePx,
                     animationSpec = tween(
                         durationMillis = IME_RECONCILE_DURATION_MS,
                         easing = FastOutSlowInEasing
@@ -386,7 +416,7 @@ fun SearchScreen(
             if (isSearchOpen) {
                 isOpenSettled = false
                 if (transitionProgress.value <= 0.001f) {
-                    closingAnchorImePx = predictedImePx
+                    activeTargetImePx = predictedImePx
                     reconciledImeAnim.snapTo(predictedImePx)
                 }
                 transitionProgress.animateTo(
@@ -409,7 +439,7 @@ fun SearchScreen(
                         easing = FastOutSlowInEasing
                     )
                 )
-                latestOnCloseTransitionFinished()
+                latestOnSearchCloseAnimationFinished()
             }
         }
 
@@ -505,8 +535,8 @@ fun SearchScreen(
                                     rowEntries.forEach { entry ->
                                         key(entry.app.packageName) {
                                             val homeCenter = if (entry.isPinnedToHome) {
-                                                homeAppPositions[entry.app.packageName]
-                                                    ?: if (isSearchOpen) initialHomePositions[entry.app.packageName] else null
+                                                capturedHomePositions[entry.app.packageName]
+                                                    ?: latestHomeAppPositions[entry.app.packageName]
                                             } else {
                                                 null
                                             }
@@ -609,7 +639,8 @@ fun SearchScreen(
                                 rowEntries.forEach { entry ->
                                     key(entry.app.packageName) {
                                         val homeCenter = if (entry.isPinnedToHome) {
-                                            homeAppPositions[entry.app.packageName]
+                                            capturedHomePositions[entry.app.packageName]
+                                                ?: latestHomeAppPositions[entry.app.packageName]
                                         } else {
                                             null
                                         }

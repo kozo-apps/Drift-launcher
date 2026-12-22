@@ -22,7 +22,7 @@ class NavBarDriftControllerTest {
     @Test
     fun initialize_placesSearchOnLeftAndPillOnRightWithinMarginsAndClampsOnResize() {
         val controller = NavBarDriftController(Random(10))
-        val initial = controller.initialize(standardBounds, nowMs = 0L)
+        val initial = controller.initialize(standardBounds)
 
         assertTrue(initial.searchOnLeft)
         assertFalse(initial.isMoving)
@@ -37,7 +37,7 @@ class NavBarDriftControllerTest {
 
         // Resizing narrower clamps safely while keeping search strictly on left and respecting minGapPx
         val narrower = standardBounds.copy(containerWidthPx = 700f)
-        val resized = controller.initialize(narrower, nowMs = 500L)
+        val resized = controller.initialize(narrower)
         assertTrue(resized.searchOnLeft)
         assertWithinHorizontalMargins(resized.searchCenterX, resized.searchWidth, narrower)
         assertWithinHorizontalMargins(resized.pillCenterX, resized.pillWidth, narrower)
@@ -48,7 +48,7 @@ class NavBarDriftControllerTest {
     @Test
     fun step_neverSwapsSidesAndKeepsControlsStrictlyInSubtleLeftRightZonesAcrossMaxAggressiveness() {
         val controller = NavBarDriftController(Random(42))
-        val initial = controller.initialize(standardBounds, nowMs = 0L)
+        val initial = controller.initialize(standardBounds)
 
         val expectedTravelRoom = controller.computeTravelRoomPx(standardBounds)
         assertTrue(
@@ -56,7 +56,6 @@ class NavBarDriftControllerTest {
             expectedTravelRoom in 1f..NavBarDriftController.MAX_SUBTLE_DRIFT_PX
         )
 
-        var nowMs = 0L
         var movingFrames = 0
         var minSearchX = initial.searchCenterX
         var maxSearchX = initial.searchCenterX
@@ -65,12 +64,11 @@ class NavBarDriftControllerTest {
 
         // Simulate 120 seconds at maximum aggressiveness in 50ms steps (2,400 steps)
         for (i in 0 until 2_400) {
-            nowMs += 50L
             val state = controller.step(
+                deltaMs = 50L,
                 bounds = standardBounds,
                 aggressiveness = 1.0f,
-                isPaused = false,
-                nowMs = nowMs
+                isPaused = false
             )
 
             assertTrue("searchCenterX must be finite", state.searchCenterX.isFinite())
@@ -113,7 +111,7 @@ class NavBarDriftControllerTest {
             minGapPx = 48f
         )
         val controller = NavBarDriftController(Random(3))
-        val initial = controller.initialize(tightBounds, nowMs = 0L)
+        val initial = controller.initialize(tightBounds)
 
         assertTrue(initial.searchOnLeft)
         assertTrue(initial.searchCenterX < initial.pillCenterX)
@@ -124,7 +122,7 @@ class NavBarDriftControllerTest {
         )
         assertFalse(initial.isMoving)
 
-        val stepped = controller.step(tightBounds, aggressiveness = 1.0f, isPaused = false, nowMs = 20_000L)
+        val stepped = controller.step(deltaMs = 20_000L, bounds = tightBounds, aggressiveness = 1.0f, isPaused = false)
         assertTrue(stepped.searchOnLeft)
         assertFalse(stepped.isMoving)
         val steppedDist = stepped.pillCenterX - stepped.searchCenterX
@@ -166,58 +164,145 @@ class NavBarDriftControllerTest {
     }
 
     @Test
-    fun step_isPausedFreezesPositionImmediatelyAndDelaysNextMoveOnUnpause() {
+    fun step_pausedMidTransitionFreezesExactStateAndResumesSmoothlyWithoutJump() {
         val controller = NavBarDriftController(Random(55))
-        controller.initialize(standardBounds, nowMs = 0L)
+        controller.initialize(standardBounds)
+        val agg = 0.9f
+        val transitionDuration = controller.computeTransitionDurationMs(agg)
 
-        // Advance until a calm drift is actively in progress
-        var nowMs = 0L
+        // Advance until a calm drift is actively in progress, then step 400ms into the transition
+        var elapsedMs = 0L
         var movingState = controller.currentState()
-        while (nowMs < 20_000L) {
-            nowMs += 40L
-            val state = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = false, nowMs = nowMs)
+        while (elapsedMs < 20_000L) {
+            elapsedMs += 40L
+            val state = controller.step(40L, standardBounds, aggressiveness = agg, isPaused = false)
             if (state.isMoving) {
-                nowMs += 400L
-                movingState = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = false, nowMs = nowMs)
+                movingState = controller.step(400L, standardBounds, aggressiveness = agg, isPaused = false)
                 break
             }
         }
         assertTrue("Expected controller to be moving before pause", movingState.isMoving)
         assertTrue(movingState.searchOnLeft)
 
-        // Pause immediately freezes current positions and sets isMoving = false
-        nowMs += 20L
-        val paused = controller.step(standardBounds, aggressiveness = 0.9f, isPaused = true, nowMs = nowMs)
-        assertFalse(paused.isMoving)
-        assertTrue(paused.searchOnLeft)
-        assertEquals(movingState.searchCenterX, paused.searchCenterX, 1e-4f)
-        assertEquals(movingState.pillCenterX, paused.pillCenterX, 1e-4f)
+        // Pause via setPaused(true) and step for 60 simulated seconds: exact coordinates & in-flight state freeze
+        assertFalse(controller.isPaused())
+        controller.setPaused(true)
+        assertTrue(controller.isPaused())
 
-        // Remains completely frozen over 20 seconds while paused
         repeat(200) {
-            nowMs += 100L
-            val s = controller.step(standardBounds, aggressiveness = 1.0f, isPaused = true, nowMs = nowMs)
-            assertFalse(s.isMoving)
+            val s = controller.step(300L, standardBounds, aggressiveness = 1.0f)
+            assertTrue("In-flight transition flag must remain frozen while paused", s.isMoving)
             assertTrue(s.searchOnLeft)
-            assertEquals(paused.searchCenterX, s.searchCenterX, 1e-4f)
-            assertEquals(paused.pillCenterX, s.pillCenterX, 1e-4f)
+            assertEquals(movingState.searchCenterX, s.searchCenterX, 1e-4f)
+            assertEquals(movingState.pillCenterX, s.pillCenterX, 1e-4f)
         }
 
-        // Unpausing should NOT jump into motion immediately; it must dwell first
-        val unpaused = controller.step(standardBounds, aggressiveness = 1.0f, isPaused = false, nowMs = nowMs + 50L)
-        assertFalse("Unpaused controller must dwell before moving again", unpaused.isMoving)
-        assertTrue(unpaused.searchOnLeft)
+        // Unpause: first frame (deltaMs = 0L) must produce ZERO catch-up jump
+        controller.setPaused(false)
+        assertFalse(controller.isPaused())
+        val resumedZero = controller.step(0L, standardBounds, aggressiveness = agg)
+        assertTrue(resumedZero.isMoving)
+        assertTrue(resumedZero.searchOnLeft)
+        assertEquals(movingState.searchCenterX, resumedZero.searchCenterX, 1e-4f)
+        assertEquals(movingState.pillCenterX, resumedZero.pillCenterX, 1e-4f)
+
+        // Next 50ms frame continues smoothly without snapping to end
+        val resumedNext = controller.step(50L, standardBounds, aggressiveness = agg)
+        assertTrue("Transition should continue smoothly after resume", resumedNext.isMoving)
+        assertTrue(resumedNext.searchOnLeft)
+
+        // Stepping remaining transition duration settles cleanly inside subtle zones
+        val settled = controller.step((transitionDuration - 450L) + 20L, standardBounds, aggressiveness = agg)
+        assertFalse("Transition should complete after remaining unpaused duration", settled.isMoving)
+        assertTrue(settled.searchOnLeft)
+        assertInsideSubtleZones(settled.searchCenterX, settled.pillCenterX, standardBounds, controller)
+    }
+
+    @Test
+    fun step_pausedDuringDwellFreezesDwellTimerWithZeroCatchUpJumpOnResume() {
+        val controller = NavBarDriftController(Random(61))
+        val initial = controller.initialize(standardBounds)
+        val agg = 0.5f
+        val expectedDwell = controller.computeDwellRangeMs(agg)
+
+        // Advance 1000ms into dwell (well below min dwell)
+        var unpausedElapsedMs = 0L
+        repeat(20) {
+            unpausedElapsedMs += 50L
+            val s = controller.step(50L, standardBounds, agg)
+            assertFalse(s.isMoving)
+        }
+
+        // Pause with explicit isPaused = true for 120 simulated seconds
+        repeat(120) {
+            val s = controller.step(1_000L, standardBounds, agg, isPaused = true)
+            assertFalse(s.isMoving)
+            assertEquals(initial.searchCenterX, s.searchCenterX, 1e-4f)
+            assertEquals(initial.pillCenterX, s.pillCenterX, 1e-4f)
+        }
+
+        // Resuming must NOT jump into motion immediately
+        val resumedZero = controller.step(0L, standardBounds, agg, isPaused = false)
+        assertFalse("Resuming after pause must not jump immediately into drift", resumedZero.isMoving)
+        assertEquals(initial.searchCenterX, resumedZero.searchCenterX, 1e-4f)
+        assertEquals(initial.pillCenterX, resumedZero.pillCenterX, 1e-4f)
+
+        // Total unpaused elapsed time until drift starts must match expected dwell range
+        var startedAtUnpausedMs = -1L
+        while (unpausedElapsedMs <= expectedDwell.last + 200L) {
+            unpausedElapsedMs += 50L
+            val s = controller.step(50L, standardBounds, agg)
+            if (s.isMoving) {
+                startedAtUnpausedMs = unpausedElapsedMs
+                break
+            }
+        }
+        assertTrue(
+            "Dwell timer must stay frozen during pause (startedAt=$startedAtUnpausedMs, expected=$expectedDwell)",
+            startedAtUnpausedMs in expectedDwell.first..(expectedDwell.last + 50L)
+        )
+    }
+
+    @Test
+    fun initialize_repeatedWithSameBoundsPreservesExactPositionsInFlightProgressAndDwellTimers() {
+        val controllerWithReinit = NavBarDriftController(Random(88))
+        val referenceController = NavBarDriftController(Random(88))
+
+        controllerWithReinit.initialize(standardBounds)
+        referenceController.initialize(standardBounds)
+
+        var sawMovingReinit = false
+        for (tick in 0 until 400) {
+            val actual = controllerWithReinit.step(50L, standardBounds, aggressiveness = 0.85f)
+            val expected = referenceController.step(50L, standardBounds, aggressiveness = 0.85f)
+
+            if (tick % 9 == 0) {
+                val reinited = controllerWithReinit.initialize(standardBounds)
+                if (reinited.isMoving) {
+                    sawMovingReinit = true
+                }
+                assertEquals(expected.searchCenterX, reinited.searchCenterX, 1e-4f)
+                assertEquals(expected.pillCenterX, reinited.pillCenterX, 1e-4f)
+                assertEquals(expected.isMoving, reinited.isMoving)
+                assertEquals(expected.searchOnLeft, reinited.searchOnLeft)
+            }
+
+            assertEquals(expected.searchCenterX, actual.searchCenterX, 1e-4f)
+            assertEquals(expected.pillCenterX, actual.pillCenterX, 1e-4f)
+            assertEquals(expected.isMoving, actual.isMoving)
+            assertEquals(expected.searchOnLeft, actual.searchOnLeft)
+        }
+
+        assertTrue("Expected repeated initialize calls during active drift transitions as well as dwell", sawMovingReinit)
     }
 
     private fun countCompletedMoves(aggressiveness: Float, seed: Int): Int {
         val controller = NavBarDriftController(Random(seed))
-        controller.initialize(standardBounds, nowMs = 0L)
-        var nowMs = 0L
+        controller.initialize(standardBounds)
         var wasMoving = false
         var completed = 0
         repeat(1_800) {
-            nowMs += 50L // 90 seconds total
-            val state = controller.step(standardBounds, aggressiveness, isPaused = false, nowMs = nowMs)
+            val state = controller.step(50L, standardBounds, aggressiveness, isPaused = false)
             assertTrue(state.searchOnLeft)
             if (wasMoving && !state.isMoving) {
                 completed++

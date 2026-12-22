@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
-import android.os.SystemClock
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -39,11 +38,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.madebykozo.driftlauncher.data.AppRepository
 import com.madebykozo.driftlauncher.data.LauncherPreferences
 import com.madebykozo.driftlauncher.data.UsageStatsRepository
 import com.madebykozo.driftlauncher.domain.ChallengeGenerator
+import com.madebykozo.driftlauncher.domain.FloatingPhysicsEngine
 import com.madebykozo.driftlauncher.domain.NavBarBounds
 import com.madebykozo.driftlauncher.domain.NavBarDriftController
 import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
@@ -78,6 +81,7 @@ import kotlinx.coroutines.withContext
 private const val PAGE_PANELS = 0
 private const val PAGE_HOME = 1
 private const val SHARED_ROTATION_DEG_PER_SECOND = 8.5f
+private const val MAX_PHYSICS_FRAME_DELTA_MS = 50L
 
 private data class PendingChallenge(
     val app: AppInfo,
@@ -100,11 +104,29 @@ fun LauncherRoot(
     onFullScreenChanged: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val settings by preferences.settingsFlow.collectAsStateWithLifecycle(
         initialValue = LauncherSettings()
     )
     val allApps by appRepository.installedAppsFlow.collectAsStateWithLifecycle()
     val rawNotificationCount by LauncherNotificationListener.activeNotificationCount.collectAsStateWithLifecycle()
+
+    var isActivityResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isActivityResumed = true
+                Lifecycle.Event.ON_PAUSE -> isActivityResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     // Single root-level continuous rotation clock shared between HomeScreen and SearchScreen for zero-jump continuity.
     var sharedRotationDegrees by remember { mutableFloatStateOf(0f) }
@@ -271,7 +293,8 @@ fun LauncherRoot(
         }
     }
 
-    // Shared horizontal nav-bar drift controller syncing HomeScreen pill + MorphingActionBar circle.
+    // Hoist BOTH physics controllers at root so positions and timers survive all HorizontalPager swipes.
+    val floatingPhysicsEngine = remember { FloatingPhysicsEngine() }
     val navBarDriftController = remember { NavBarDriftController() }
     var navBarBounds by remember { mutableStateOf<NavBarBounds?>(null) }
     var navBarState by remember {
@@ -295,28 +318,49 @@ fun LauncherRoot(
     val widgetPageFraction =
         (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction)).coerceIn(0f, 1f)
 
-    val latestAggressiveness by rememberUpdatedState(settings.aggressiveness)
-    val isNavDriftPaused = isPillPressed ||
-        isSearchBarPressed ||
-        isSearchOpen ||
-        isSearchOverlayMounted ||
+    val isSearchClosing = !isSearchOpen && isSearchOverlayMounted
+    val isHomePhysicsPaused = isSearchOpen ||
+        isSearchClosing ||
         isSettingsOpen ||
         showWidgetPicker ||
         pendingChallenge != null ||
-        widgetPageFraction > 0.01f
-    val latestIsNavDriftPaused by rememberUpdatedState(isNavDriftPaused)
+        pagerState.currentPage != PAGE_HOME ||
+        pagerState.isScrollInProgress ||
+        widgetPageFraction > 0.01f ||
+        !isActivityResumed
+
+    val isNavDriftPaused = isHomePhysicsPaused || isPillPressed || isSearchBarPressed
+    val latestAggressiveness by rememberUpdatedState(settings.aggressiveness)
 
     LaunchedEffect(navBarBounds) {
         val bounds = navBarBounds ?: return@LaunchedEffect
-        navBarState = navBarDriftController.initialize(bounds, SystemClock.uptimeMillis())
+        navBarState = navBarDriftController.initialize(bounds)
+    }
+
+    LaunchedEffect(isNavDriftPaused) {
+        navBarDriftController.setPaused(isNavDriftPaused)
+    }
+
+    LaunchedEffect(navBarBounds, isNavDriftPaused) {
+        val bounds = navBarBounds ?: return@LaunchedEffect
+        if (isNavDriftPaused) {
+            navBarState = navBarDriftController.currentState()
+            return@LaunchedEffect
+        }
+        var lastFrameNanos = 0L
         while (isActive) {
-            withFrameNanos {
-                val nowMs = SystemClock.uptimeMillis()
+            withFrameNanos { frameNanos ->
+                val deltaMs = if (lastFrameNanos == 0L) {
+                    0L
+                } else {
+                    ((frameNanos - lastFrameNanos) / 1_000_000L).coerceIn(0L, MAX_PHYSICS_FRAME_DELTA_MS)
+                }
+                lastFrameNanos = frameNanos
                 navBarState = navBarDriftController.step(
+                    deltaMs = deltaMs,
                     bounds = bounds,
                     aggressiveness = latestAggressiveness,
-                    isPaused = latestIsNavDriftPaused,
-                    nowMs = nowMs
+                    isPaused = false
                 )
             }
         }
@@ -474,6 +518,8 @@ fun LauncherRoot(
                     )
 
                     PAGE_HOME -> HomeScreen(
+                        physicsEngine = floatingPhysicsEngine,
+                        isPhysicsPaused = isHomePhysicsPaused,
                         homeApps = homeApps,
                         essentialApps = essentialApps,
                         aggressiveness = settings.aggressiveness,
@@ -515,7 +561,7 @@ fun LauncherRoot(
                 }
             }
 
-            // Mounted across open AND close glides so HomeScreen reveals its icons only once Search settles back.
+            // Mounted across open AND close glides so HomeScreen reveals & unpauses only once Search finishes returning.
             if (isSearchOverlayMounted && !isSettingsOpen) {
                 SearchScreen(
                     isSearchOpen = isSearchOpen,
@@ -525,6 +571,7 @@ fun LauncherRoot(
                     homeAppPositions = homeAppPositions,
                     searchQuery = searchQuery,
                     cachedImeHeightDp = settings.cachedImeHeightDp,
+                    cachedImeHeightPx = settings.cachedImeHeightPx,
                     monochromeIcons = settings.monochromeIcons,
                     isSearchRiseSettled = isSearchRiseSettled,
                     sharedRotationDegrees = sharedRotationDegrees,
@@ -554,7 +601,7 @@ fun LauncherRoot(
                         touchWarpPosition = position
                         touchWarpIntensity = intensity
                     },
-                    onCloseTransitionFinished = {
+                    onSearchCloseAnimationFinished = {
                         if (!isSearchOpen) {
                             isSearchOverlayMounted = false
                             searchMode = SearchMode.NORMAL
@@ -593,6 +640,7 @@ fun LauncherRoot(
                     searchMode = searchMode,
                     searchQuery = searchQuery,
                     cachedImeHeightDp = settings.cachedImeHeightDp,
+                    cachedImeHeightPx = settings.cachedImeHeightPx,
                     haptics = haptics,
                     onSearchQueryChange = { searchQuery = it },
                     onSearchIconClick = { openSearch(SearchMode.NORMAL) },
@@ -607,8 +655,8 @@ fun LauncherRoot(
                     },
                     onPressStateChanged = { pressed -> isSearchBarPressed = pressed },
                     onSearchRiseFinished = { isSearchRiseSettled = true },
-                    onImeHeightMeasured = { measuredDp ->
-                        scope.launch { preferences.setCachedImeHeightDp(measuredDp) }
+                    onImeHeightMeasuredPx = { measuredPx ->
+                        scope.launch { preferences.setCachedImeHeightPx(measuredPx) }
                     },
                     isLightTheme = !darkTheme,
                     modifier = Modifier.align(Alignment.BottomCenter)

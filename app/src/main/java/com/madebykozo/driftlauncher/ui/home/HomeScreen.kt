@@ -1,6 +1,5 @@
 package com.madebykozo.driftlauncher.ui.home
 
-import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -109,6 +108,8 @@ private const val POSITION_REPORT_EPSILON_PX = 0.5f
 
 @Composable
 fun HomeScreen(
+    physicsEngine: FloatingPhysicsEngine,
+    isPhysicsPaused: Boolean,
     homeApps: List<AppInfo>,
     essentialApps: List<AppInfo>,
     aggressiveness: Float,
@@ -136,9 +137,14 @@ fun HomeScreen(
     val visibleEssentialApps = remember(essentialApps) { essentialApps.take(MAX_ESSENTIAL_APPS) }
     val appPackages = remember(visibleHomeApps) { visibleHomeApps.map { it.packageName } }
 
-    val physicsEngine = remember { FloatingPhysicsEngine() }
-    var statesByPackage by remember { mutableStateOf<Map<String, GridAppState>>(emptyMap()) }
+    var statesByPackage by remember(physicsEngine) {
+        mutableStateOf(physicsEngine.currentStates().associateBy { it.packageName })
+    }
     var lastReportedPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
+
+    LaunchedEffect(physicsEngine, isPhysicsPaused) {
+        physicsEngine.setPaused(isPhysicsPaused)
+    }
 
     var hintMessage by remember { mutableStateOf<String?>(null) }
     var hintTriggerId by remember { mutableLongStateOf(0L) }
@@ -287,12 +293,11 @@ fun HomeScreen(
         }
         val latestBounds by rememberUpdatedState(bounds)
 
-        LaunchedEffect(appPackages, bounds) {
+        LaunchedEffect(physicsEngine, appPackages, bounds) {
             if (bounds.widthPx > 0f && bounds.heightPx > 0f) {
                 val synced = physicsEngine.syncApps(
                     packageNames = appPackages,
-                    bounds = bounds,
-                    nowMs = SystemClock.uptimeMillis()
+                    bounds = bounds
                 )
                 val nextMap = synced.associateBy { it.packageName }
                 statesByPackage = nextMap
@@ -300,27 +305,34 @@ fun HomeScreen(
             }
         }
 
-        // Pause physics stepping while Search owns the floating apps so reported coordinates stay locked.
-        LaunchedEffect(appPackages.isNotEmpty(), hideFloatingAppsForSearch) {
-            if (appPackages.isEmpty() || hideFloatingAppsForSearch) return@LaunchedEffect
+        // Strict pause freeze: do not advance simulation timers while paused; sync exact frozen states cleanly.
+        LaunchedEffect(physicsEngine, appPackages.isNotEmpty(), isPhysicsPaused) {
+            if (isPhysicsPaused || appPackages.isEmpty()) {
+                val frozenMap = physicsEngine.currentStates().associateBy { it.packageName }
+                statesByPackage = frozenMap
+                if (latestBounds.iconSizePx > 0f && frozenMap.isNotEmpty()) {
+                    reportPositionsIfChanged(frozenMap, latestBounds.iconSizePx * 0.5f)
+                }
+                return@LaunchedEffect
+            }
             var lastFrameNanos = 0L
             while (isActive) {
                 withFrameNanos { frameNanos ->
                     val currentBounds = latestBounds
-                    val dtSeconds = if (lastFrameNanos == 0L) {
-                        0f
+                    val deltaMs = if (lastFrameNanos == 0L) {
+                        0L
                     } else {
-                        ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                        ((frameNanos - lastFrameNanos) / 1_000_000L).coerceIn(0L, 50L)
                     }
                     lastFrameNanos = frameNanos
 
                     if (currentBounds.widthPx > 0f && currentBounds.heightPx > 0f) {
                         val stepped = physicsEngine.step(
-                            dtSeconds = dtSeconds,
+                            deltaMs = deltaMs,
                             bounds = currentBounds,
                             aggressiveness = latestAggressiveness,
                             usageMillisByPackage = latestUsageMap,
-                            nowMs = SystemClock.uptimeMillis()
+                            isPaused = false
                         )
                         val nextMap = stepped.associateBy { it.packageName }
                         statesByPackage = nextMap
@@ -383,7 +395,7 @@ fun HomeScreen(
                             ringPaddingPx = ringPaddingPx,
                             stateProvider = { statesByPackage[app.packageName] },
                             sharedRotationDegrees = sharedRotationDegrees,
-                            onPointerTouch = { pointerX, pointerY, nowMs ->
+                            onPointerTouch = { pointerX, pointerY ->
                                 val usageMs = latestUsageMap[app.packageName] ?: 0L
                                 val evaded = physicsEngine.onPointerTouch(
                                     packageName = app.packageName,
@@ -391,16 +403,15 @@ fun HomeScreen(
                                     pointerY = pointerY,
                                     bounds = latestBounds,
                                     aggressiveness = latestAggressiveness,
-                                    usageMillis = usageMs,
-                                    nowMs = nowMs
+                                    usageMillis = usageMs
                                 )
                                 if (evaded) {
                                     val updated = physicsEngine.step(
-                                        dtSeconds = 0f,
+                                        deltaMs = 0L,
                                         bounds = latestBounds,
                                         aggressiveness = latestAggressiveness,
                                         usageMillisByPackage = latestUsageMap,
-                                        nowMs = nowMs
+                                        isPaused = false
                                     )
                                     val nextMap = updated.associateBy { it.packageName }
                                     statesByPackage = nextMap
@@ -408,11 +419,10 @@ fun HomeScreen(
                                 }
                                 evaded
                             },
-                            onSetHeld = { held, nowMs ->
+                            onSetHeld = { held ->
                                 val updated = physicsEngine.setHeld(
                                     packageName = app.packageName,
-                                    held = held,
-                                    nowMs = nowMs
+                                    held = held
                                 )
                                 val nextMap = updated.associateBy { it.packageName }
                                 statesByPackage = nextMap
@@ -512,8 +522,8 @@ private fun FloatingAppNode(
     ringPaddingPx: Float,
     stateProvider: () -> GridAppState?,
     sharedRotationDegrees: Float,
-    onPointerTouch: (Float, Float, Long) -> Boolean,
-    onSetHeld: (Boolean, Long) -> Unit,
+    onPointerTouch: (Float, Float) -> Boolean,
+    onSetHeld: (Boolean) -> Unit,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
     onEvaded: (Offset) -> Unit,
     onTapBlocked: () -> Unit,
@@ -585,7 +595,7 @@ private fun FloatingAppNode(
                 isHeld = false
                 holdProgress = 0f
                 latestHaptics.cancelHold()
-                latestOnSetHeld(false, SystemClock.uptimeMillis())
+                latestOnSetHeld(false)
                 latestOnTouchWarpChanged(null, 0f)
             }
         }
@@ -624,8 +634,7 @@ private fun FloatingAppNode(
                             y = baseY + iconSizePx / 2f
                         )
 
-                        val nowMs = SystemClock.uptimeMillis()
-                        val evaded = latestOnPointerTouch(pointerGlobalX, pointerGlobalY, nowMs)
+                        val evaded = latestOnPointerTouch(pointerGlobalX, pointerGlobalY)
                         if (evaded) {
                             latestHaptics.cancelHold()
                             down.consume()
@@ -638,7 +647,7 @@ private fun FloatingAppNode(
                         }
 
                         // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
-                        latestOnSetHeld(true, nowMs)
+                        latestOnSetHeld(true)
                         isHeld = true
                         holdProgress = 0f
                         latestOnTouchWarpChanged(iconCenterOffset, 0.35f)
@@ -667,7 +676,7 @@ private fun FloatingAppNode(
                                     latestOnTouchWarpChanged(null, 0f)
                                     isHeld = false
                                     holdProgress = 0f
-                                    latestOnSetHeld(false, SystemClock.uptimeMillis())
+                                    latestOnSetHeld(false)
                                     latestOnHoldLaunch()
                                     break
                                 } else {
@@ -697,7 +706,7 @@ private fun FloatingAppNode(
                                 holdProgress = 0f
                                 latestHaptics.cancelHold()
                                 latestOnTouchWarpChanged(null, 0f)
-                                latestOnSetHeld(false, SystemClock.uptimeMillis())
+                                latestOnSetHeld(false)
                                 if (!cancelledByDrag) {
                                     latestHaptics.tapWithCooldown()
                                     triggerShake()

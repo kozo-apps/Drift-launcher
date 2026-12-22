@@ -57,7 +57,9 @@ class LauncherPreferences(private val context: Context) {
                 isFullScreen = prefs[KEY_IS_FULL_SCREEN] ?: DEFAULT_IS_FULL_SCREEN,
                 monochromeIcons = prefs[KEY_MONOCHROME_ICONS] ?: DEFAULT_MONOCHROME_ICONS,
                 cachedImeHeightDp = (prefs[KEY_CACHED_IME_HEIGHT_DP] ?: DEFAULT_CACHED_IME_HEIGHT_DP)
-                    .coerceIn(MIN_CACHED_IME_HEIGHT_DP, MAX_CACHED_IME_HEIGHT_DP)
+                    .coerceIn(MIN_CACHED_IME_HEIGHT_DP, MAX_CACHED_IME_HEIGHT_DP),
+                cachedImeHeightPx = (prefs[KEY_CACHED_IME_HEIGHT_PX] ?: DEFAULT_CACHED_IME_HEIGHT_PX)
+                    .coerceIn(MIN_CACHED_IME_HEIGHT_PX, MAX_CACHED_IME_HEIGHT_PX)
             )
         }
 
@@ -278,6 +280,13 @@ class LauncherPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setCachedImeHeightPx(heightPx: Int) {
+        val clamped = heightPx.coerceIn(MIN_CACHED_IME_HEIGHT_PX, MAX_CACHED_IME_HEIGHT_PX)
+        dataStore.edit { prefs ->
+            prefs[KEY_CACHED_IME_HEIGHT_PX] = clamped
+        }
+    }
+
     suspend fun setSavedWidgets(widgets: List<SavedWidget>) {
         val encoded = encodeSavedWidgets(widgets)
         dataStore.edit { prefs ->
@@ -449,6 +458,9 @@ class LauncherPreferences(private val context: Context) {
         private const val DEFAULT_CACHED_IME_HEIGHT_DP = 300
         private const val MIN_CACHED_IME_HEIGHT_DP = 180
         private const val MAX_CACHED_IME_HEIGHT_DP = 480
+        private const val DEFAULT_CACHED_IME_HEIGHT_PX = 0
+        private const val MIN_CACHED_IME_HEIGHT_PX = 0
+        private const val MAX_CACHED_IME_HEIGHT_PX = 2400
         private const val DEFAULT_WIDGET_HEIGHT_DP = 180
         private const val MIN_WIDGET_HEIGHT_DP = 100
         private const val MAX_WIDGET_HEIGHT_DP = 600
@@ -466,6 +478,7 @@ class LauncherPreferences(private val context: Context) {
         private val KEY_IS_FULL_SCREEN = booleanPreferencesKey("is_full_screen")
         private val KEY_MONOCHROME_ICONS = booleanPreferencesKey("monochrome_icons")
         private val KEY_CACHED_IME_HEIGHT_DP = intPreferencesKey("cached_ime_height_dp")
+        private val KEY_CACHED_IME_HEIGHT_PX = intPreferencesKey("cached_ime_height_px")
 
         internal fun parseThemeMode(raw: String?): ThemeMode {
             val normalized = raw?.trim()

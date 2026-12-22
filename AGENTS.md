@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: `5` for `v0.1.0-alpha.5` (started at `1`; **strictly increment by `+1`** on every release).
-- **`versionName`**: `"0.1.0-alpha.5"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `6` for `v0.1.0-alpha.6` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-alpha.6"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -29,7 +29,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
   - `saved_widgets` (backward-compatible format: decodes legacy 3-field `appWidgetId:orderIndex:heightDp` with default `spanColumns = 2` and 4-field `appWidgetId:orderIndex:heightDp:spanColumns` with `spanColumns` clamped to `1..2`; encodes with 4 fields)
   - `is_full_screen` (boolean, default `true`)
   - `monochrome_icons` (boolean, default `false`)
-  - `cached_ime_height_dp` (int, default `300`, clamped to `180..480`)
+  - `cached_ime_height_dp` (int, default `300`, clamped to `180..480`; fallback when `cached_ime_height_px == 0`)
+  - `cached_ime_height_px` (int, default `0`, clamped to `0..2400`; exact pixel IME bottom inset with `cached_ime_height_dp` fallback when `0`)
 - **`ThemeMode.DARK` migration rule**: Legacy stored `"AMOLED_DARK"` values (as well as unknown or null values) in `theme_mode` MUST map safely to `ThemeMode.DARK` on read without crashing or resetting user preferences.
 
 ### CI Metadata Schema (`meta.json`) (Pinned)
@@ -37,8 +38,8 @@ CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and 
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 5,
-  "versionName": "0.1.0-alpha.5",
+  "versionCode": 6,
+  "versionName": "0.1.0-alpha.6",
   "buildType": "debug"
 }
 ```
@@ -76,8 +77,13 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
 Core domain models live in `app/src/main/java/com/madebykozo/driftlauncher/model/Models.kt`:
 - Constants: `GRID_SPACING_DP = 48` (single source of truth for sparse dot grid drawing and physics anchor snapping)
 - Enums: `ThemeMode` (`DARK`, `LIGHT`, `SYSTEM`), `ChallengeType` (`MATH`, `CODING_MCQ`, `RANDOM`), `MorphBarMode` (`SEARCH_ICON`, `ADD_WIDGET_PILL`, `ADD_WIDGET_CIRCLE`, `SEARCH_INPUT`), `TopPillMode` (`STATUS`, `PANEL_EDIT`, `SETTINGS`, `HIDDEN`), `HomePinResult` (`ADDED`, `REMOVED`, `FULL`), `SearchMode` (`NORMAL`, `UNINSTALL`)
-- Data classes: `StatusSnapshot`, `AppInfo`, `SavedWidget` (with `spanColumns: Int = 2`, `1` = half width, `2` = full width), `LauncherSettings` (with `isFullScreen: Boolean = true`, `monochromeIcons: Boolean = false`, `cachedImeHeightDp: Int = 300`), `GridAppState`, `NavBarDriftState`
+- Data classes: `StatusSnapshot`, `AppInfo`, `SavedWidget` (with `spanColumns: Int = 2`, `1` = half width, `2` = full width), `LauncherSettings` (with `isFullScreen: Boolean = true`, `monochromeIcons: Boolean = false`, `cachedImeHeightDp: Int = 300`, `cachedImeHeightPx: Int = 0`), `GridAppState`, `NavBarDriftState`
 - Challenge hierarchy: `sealed interface ChallengeQuestion`, `MathQuestion`, `CodingMcqQuestion`
+
+Hoisted pause-safe simulation-clock contract (`domain/FloatingPhysicsEngine.kt` & `domain/NavBarDriftController.kt`):
+- Both controllers remain 100% pure Kotlin/JVM (zero `android.*` imports) and own an internal monotonic `simTimeMs: Long` clock plus a `paused: Boolean` flag (`setPaused(paused: Boolean)` / `isPaused(): Boolean`) instead of wall-clock `nowMs` timestamps.
+- `step(deltaMs, ..., isPaused = this.paused)` advances `simTimeMs` by `0L` whenever `isPaused == true`, completely freezing live coordinates, in-flight transition progress, dwell countdowns, and evasion cooldowns so resuming after a long pause (Search open, Panel swipe, Settings, or backgrounding) never produces a wall-clock catch-up jump.
+- Re-syncing `FloatingPhysicsEngine.syncApps(packageNames, bounds)` or re-initializing `NavBarDriftController.initialize(bounds)` with compatible bounds preserves exact positions, in-flight transitions, cooldowns, and remaining dwell timers across pager recompositions.
 
 Haptic feedback contract lives in `app/src/main/java/com/madebykozo/driftlauncher/haptics/HapticFeedbackController.kt` (`com.madebykozo.driftlauncher.haptics`):
 - Public constructor `HapticFeedbackController(context: Context)` backed by Android `VibratorManager` (API 31+) / `Vibrator` (API 26–30) and `VibrationEffect`, guarded by `hasVibrator()` and `runCatching`; internal constructor accepts `HapticDriver` + `clockMs: () -> Long` for pure-JVM testing.

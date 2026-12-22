@@ -123,7 +123,7 @@ private const val ImeReconcileDurationMs = 220
 private const val ImeSettleDebounceMs = 180L
 private const val ImeMinCachedDp = 180
 private const val ImeMaxCachedDp = 480
-private const val ImeMeasureDeltaThresholdDp = 4
+private const val ImeDeadbandPx = 2f
 
 @Composable
 fun MorphingActionBar(
@@ -137,6 +137,7 @@ fun MorphingActionBar(
     searchMode: SearchMode,
     searchQuery: String,
     cachedImeHeightDp: Int,
+    cachedImeHeightPx: Int,
     haptics: HapticFeedbackController,
     onSearchQueryChange: (String) -> Unit,
     onSearchIconClick: () -> Unit,
@@ -145,7 +146,7 @@ fun MorphingActionBar(
     onClearOrCloseSearch: () -> Unit,
     onPressStateChanged: (Boolean) -> Unit,
     onSearchRiseFinished: () -> Unit,
-    onImeHeightMeasured: (Int) -> Unit,
+    onImeHeightMeasuredPx: (Int) -> Unit,
     isLightTheme: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -293,13 +294,13 @@ fun MorphingActionBar(
     val interactionSource = remember { MutableInteractionSource() }
     val isClickablePressed by interactionSource.collectIsPressedAsState()
     val latestHaptics by rememberUpdatedState(haptics)
-    val latestCachedImeHeightDp by rememberUpdatedState(cachedImeHeightDp)
+    val latestCachedImeHeightPx by rememberUpdatedState(cachedImeHeightPx)
     val latestOnSearchIconClick by rememberUpdatedState(onSearchIconClick)
     val latestOnSearchLongPress by rememberUpdatedState(onSearchLongPress)
     val latestOnAddWidgetClick by rememberUpdatedState(onAddWidgetClick)
     val latestOnPressStateChanged by rememberUpdatedState(onPressStateChanged)
     val latestOnSearchRiseFinished by rememberUpdatedState(onSearchRiseFinished)
-    val latestOnImeHeightMeasured by rememberUpdatedState(onImeHeightMeasured)
+    val latestOnImeHeightMeasuredPx by rememberUpdatedState(onImeHeightMeasuredPx)
 
     LaunchedEffect(isClickablePressed, isSearchCirclePressed, isSearchActive) {
         latestOnPressStateChanged((isClickablePressed || isSearchCirclePressed) && !isSearchActive)
@@ -341,68 +342,88 @@ fun MorphingActionBar(
         val bottomMarginPx = with(density) { MorphBarBottomMargin.toPx() }
         val circleWidthPx = with(density) { MorphBarCircleWidth.toPx() }
 
+        // Single pixel-accurate bottom-inset coordinate space (zero .imePadding() or .navigationBarsPadding()).
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
-        val realImeBottomPx = WindowInsets.ime.getBottom(density).toFloat()
+        val liveImeBottomPx = WindowInsets.ime.getBottom(density)
+        val maxImeHeightPx = (maxHeightPx * 0.62f).coerceAtLeast(navBarBottomPx)
+        val fallbackImePx = with(density) {
+            cachedImeHeightDp.coerceIn(ImeMinCachedDp, ImeMaxCachedDp).dp.toPx()
+        }
+        val predictedImePx = (if (cachedImeHeightPx > 0) cachedImeHeightPx.toFloat() else fallbackImePx)
+            .coerceIn(navBarBottomPx, maxImeHeightPx)
+
         val imeOpenThresholdPx = navBarBottomPx + with(density) { 80.dp.toPx() }
-        val isRealImeVisible = realImeBottomPx > imeOpenThresholdPx
+        val isImeOpenNow = liveImeBottomPx > imeOpenThresholdPx
+
+        val restingBottomPx = navBarBottomPx + bottomMarginPx
+        val clampedSearchProgress = searchProgress.coerceIn(0f, 1f)
+        val isClosedAtRest = !isSearchActive && clampedSearchProgress <= 0.001f
+
+        val latestNavBarBottomPx by rememberUpdatedState(navBarBottomPx)
+        val latestMaxImeHeightPx by rememberUpdatedState(maxImeHeightPx)
+        val latestPredictedImePx by rememberUpdatedState(predictedImePx)
+        val latestIsImeOpenNow by rememberUpdatedState(isImeOpenNow)
 
         var hasRealImeShownDuringSession by remember { mutableStateOf(false) }
-        var hasRealImeSettled by remember { mutableStateOf(false) }
+        var activeTargetImePx by remember { mutableFloatStateOf(predictedImePx) }
+        var closingAnchorImePx by remember { mutableFloatStateOf(predictedImePx) }
+        val reconciledImeAnim = remember { Animatable(predictedImePx) }
 
-        LaunchedEffect(isSearchActive, isRealImeVisible) {
-            if (!isSearchActive) {
-                hasRealImeShownDuringSession = false
-                hasRealImeSettled = false
-            } else if (isRealImeVisible) {
-                hasRealImeShownDuringSession = true
-            } else {
-                hasRealImeSettled = false
+        // Keep anchor snapped to predictedImePx while closed at rest so Search opens in one smooth trajectory.
+        LaunchedEffect(isClosedAtRest, predictedImePx) {
+            if (isClosedAtRest) {
+                activeTargetImePx = predictedImePx
+                closingAnchorImePx = predictedImePx
+                reconciledImeAnim.snapTo(predictedImePx)
             }
         }
 
-        // Wait briefly for the IME opening animation to settle before persisting the measured height.
-        LaunchedEffect(isSearchActive, isRealImeVisible, realImeBottomPx) {
-            if (isSearchActive && isRealImeVisible) {
-                delay(ImeSettleDebounceMs)
-                hasRealImeSettled = true
-                val measuredImeDp = (realImeBottomPx / density.density)
-                    .roundToInt()
-                    .coerceIn(ImeMinCachedDp, ImeMaxCachedDp)
-                if (abs(measuredImeDp - latestCachedImeHeightDp) >= ImeMeasureDeltaThresholdDp) {
-                    latestOnImeHeightMeasured(measuredImeDp)
+        // Start each Search session at predictedImePx; freeze closingAnchorImePx while closing so descent never nudges upward.
+        LaunchedEffect(isSearchActive) {
+            if (isSearchActive) {
+                hasRealImeShownDuringSession = latestIsImeOpenNow
+                activeTargetImePx = latestPredictedImePx
+                if (searchProgressState.value <= 0.001f) {
+                    reconciledImeAnim.snapTo(latestPredictedImePx)
+                }
+            } else {
+                hasRealImeShownDuringSession = false
+                closingAnchorImePx = reconciledImeAnim.value
+                reconciledImeAnim.snapTo(closingAnchorImePx)
+            }
+        }
+
+        // Settle smoothly down to navBarBottomPx if the user explicitly dismisses the keyboard while Search stays open.
+        LaunchedEffect(isSearchActive, isImeOpenNow) {
+            if (isSearchActive) {
+                if (isImeOpenNow) {
+                    hasRealImeShownDuringSession = true
+                } else if (hasRealImeShownDuringSession) {
+                    activeTargetImePx = latestNavBarBottomPx
                 }
             }
         }
 
-        val restingBottomPx = navBarBottomPx + bottomMarginPx
-        val predictedImePx = with(density) {
-            cachedImeHeightDp.coerceIn(ImeMinCachedDp, ImeMaxCachedDp).dp.toPx()
-        }.coerceAtMost((maxHeightPx * 0.50f).coerceAtLeast(navBarBottomPx))
-
-        val clampedSearchProgress = searchProgress.coerceIn(0f, 1f)
-        val isClosedAtRest = !isSearchActive && clampedSearchProgress <= 0.001f
-
-        val reconciledImeAnim = remember { Animatable(predictedImePx) }
-        var closingAnchorImePx by remember { mutableFloatStateOf(predictedImePx) }
-
-        val targetImeHeightPx = when {
-            !isSearchActive -> closingAnchorImePx
-            isRealImeVisible -> {
-                val clampedReal = realImeBottomPx.coerceAtMost(maxHeightPx * 0.62f)
-                if (hasRealImeSettled) clampedReal else maxOf(predictedImePx, clampedReal)
+        // Wait until liveImeBottomPx stays unchanged across the settle debounce so the IME animation has finished
+        // before persisting exact pixels and checking the 2px deadband.
+        LaunchedEffect(isSearchActive, isImeOpenNow, liveImeBottomPx) {
+            if (isSearchActive && isImeOpenNow && liveImeBottomPx > 0) {
+                delay(ImeSettleDebounceMs)
+                if (liveImeBottomPx != latestCachedImeHeightPx) {
+                    latestOnImeHeightMeasuredPx(liveImeBottomPx)
+                }
+                val clampedLivePx = liveImeBottomPx.toFloat()
+                    .coerceIn(latestNavBarBottomPx, latestMaxImeHeightPx)
+                if (abs(clampedLivePx - activeTargetImePx) > ImeDeadbandPx) {
+                    activeTargetImePx = clampedLivePx
+                }
             }
-            hasRealImeShownDuringSession -> navBarBottomPx
-            else -> predictedImePx
         }
 
-        LaunchedEffect(isSearchActive, isClosedAtRest, targetImeHeightPx, predictedImePx) {
-            if (isClosedAtRest) {
-                closingAnchorImePx = predictedImePx
-                reconciledImeAnim.snapTo(predictedImePx)
-            } else if (isSearchActive) {
-                closingAnchorImePx = targetImeHeightPx
+        LaunchedEffect(isSearchActive, activeTargetImePx) {
+            if (isSearchActive && abs(reconciledImeAnim.value - activeTargetImePx) > 0.5f) {
                 reconciledImeAnim.animateTo(
-                    targetValue = targetImeHeightPx,
+                    targetValue = activeTargetImePx,
                     animationSpec = tween(
                         durationMillis = ImeReconcileDurationMs,
                         easing = FastOutSlowInEasing

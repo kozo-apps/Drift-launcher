@@ -43,7 +43,8 @@ data class LauncherSettings(
     val savedWidgets: List<SavedWidget> = emptyList(),
     val isFullScreen: Boolean = true,
     val monochromeIcons: Boolean = false,
-    val cachedImeHeightDp: Int = 300
+    val cachedImeHeightDp: Int = 300,
+    val cachedImeHeightPx: Int = 0
 )
 
 data class GridAppState(
