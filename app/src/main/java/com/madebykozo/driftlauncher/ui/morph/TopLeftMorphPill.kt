@@ -5,7 +5,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,25 +23,34 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorProducer
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -300,7 +308,9 @@ fun TopLeftMorphPill(
     val colorScheme = MaterialTheme.colorScheme
     val isEditHighlighted = lastVisibleMode == TopPillMode.PANEL_EDIT && isPanelEditMode
 
-    val containerColor by animateColorAsState(
+    // Never read containerColorState/contentColorState/borderColorState in composition;
+    // all three are read strictly in drawWithContent, Canvas, and BasicText ColorProducers.
+    val containerColorState = animateColorAsState(
         targetValue = when {
             isEditHighlighted -> colorScheme.primaryContainer
             lastVisibleMode == TopPillMode.STATUS -> colorScheme.surfaceContainerHigh.copy(alpha = 0.88f)
@@ -313,7 +323,7 @@ fun TopLeftMorphPill(
         label = "topLeftPillContainerColor"
     )
 
-    val contentColor by animateColorAsState(
+    val contentColorState = animateColorAsState(
         targetValue = if (isEditHighlighted) {
             colorScheme.onPrimaryContainer
         } else {
@@ -326,7 +336,7 @@ fun TopLeftMorphPill(
         label = "topLeftPillContentColor"
     )
 
-    val borderColor by animateColorAsState(
+    val borderColorState = animateColorAsState(
         targetValue = if (isEditHighlighted) {
             colorScheme.primary.copy(alpha = 0.28f)
         } else {
@@ -339,6 +349,39 @@ fun TopLeftMorphPill(
         label = "topLeftPillBorderColor"
     )
 
+    val primaryTextColorProducer = remember(contentColorState) {
+        ColorProducer { contentColorState.value }
+    }
+    val mutedTextColorProducer = remember(contentColorState) {
+        ColorProducer { contentColorState.value.copy(alpha = 0.65f) }
+    }
+    val metaTextColorProducer = remember(contentColorState) {
+        ColorProducer { contentColorState.value.copy(alpha = 0.9f) }
+    }
+    val primaryIconTintProvider = remember(contentColorState) {
+        { contentColorState.value }
+    }
+    val mutedIconTintProvider = remember(contentColorState) {
+        { contentColorState.value.copy(alpha = 0.65f) }
+    }
+    val primaryHighlightColor = colorScheme.primary
+    val notifIconTintProvider = remember(clampedNotifs > 0, primaryHighlightColor, contentColorState) {
+        {
+            if (clampedNotifs > 0) {
+                primaryHighlightColor
+            } else {
+                contentColorState.value.copy(alpha = 0.65f)
+            }
+        }
+    }
+
+    val staticRippleColor = if (isEditHighlighted) {
+        colorScheme.onPrimaryContainer
+    } else {
+        colorScheme.onSurface
+    }
+    val shadowElevationPx = with(density) { 2.dp.toPx() }
+
     val interactionSource = remember { MutableInteractionSource() }
     val isClickable = mode == TopPillMode.PANEL_EDIT || mode == TopPillMode.SETTINGS
 
@@ -350,6 +393,30 @@ fun TopLeftMorphPill(
                 "$clampedNotifs notifications"
         }
         TopPillMode.HIDDEN -> ""
+    }
+
+    val interactionModifier = if (isClickable) {
+        Modifier
+            .semantics {
+                contentDescription = actionDescription
+                role = Role.Button
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current
+            ) {
+                when (mode) {
+                    TopPillMode.PANEL_EDIT -> onTogglePanelEdit()
+                    TopPillMode.SETTINGS -> onOpenSettings()
+                    else -> Unit
+                }
+            }
+    } else if (mode == TopPillMode.STATUS) {
+        Modifier.semantics {
+            contentDescription = actionDescription
+        }
+    } else {
+        Modifier
     }
 
     Box(
@@ -368,56 +435,49 @@ fun TopLeftMorphPill(
             },
         contentAlignment = Alignment.TopStart
     ) {
-        Surface(
-            shape = TopPillShape,
-            color = containerColor,
-            contentColor = contentColor,
-            border = BorderStroke(1.dp, borderColor),
-            tonalElevation = 1.dp,
-            shadowElevation = if (isVisible) 2.dp else 0.dp,
-            modifier = Modifier.layout { measurable, _ ->
-                val widthPx = animatedWidthState.value.roundToPx().coerceAtLeast(0)
-                val heightPx = TopPillHeight.roundToPx().coerceAtLeast(0)
-                val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
-                layout(widthPx, heightPx) {
-                    placeable.placeRelative(0, 0)
-                }
-            }
-        ) {
-            val interactionModifier = if (isClickable) {
-                Modifier
-                    .semantics {
-                        contentDescription = actionDescription
-                        role = Role.Button
-                    }
-                    .clickable(
-                        interactionSource = interactionSource,
-                        indication = LocalIndication.current
-                    ) {
-                        when (mode) {
-                            TopPillMode.PANEL_EDIT -> onTogglePanelEdit()
-                            TopPillMode.SETTINGS -> onOpenSettings()
-                            else -> Unit
-                        }
-                    }
-            } else if (mode == TopPillMode.STATUS) {
-                Modifier.semantics {
-                    contentDescription = actionDescription
-                }
-            } else {
-                Modifier
-            }
-
+        CompositionLocalProvider(LocalContentColor provides staticRippleColor) {
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .clip(TopPillShape)
+                    .graphicsLayer {
+                        shadowElevation = pillAlphaState.value * shadowElevationPx
+                        shape = TopPillShape
+                        clip = true
+                    }
+                    .layout { measurable, _ ->
+                        val widthPx = animatedWidthState.value.roundToPx().coerceAtLeast(0)
+                        val heightPx = TopPillHeight.roundToPx().coerceAtLeast(0)
+                        val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
+                        layout(widthPx, heightPx) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
+                    .drawWithContent {
+                        val corner = TopPillCornerRadius.toPx()
+                        drawRoundRect(
+                            color = containerColorState.value,
+                            cornerRadius = CornerRadius(corner, corner)
+                        )
+                        drawContent()
+                        val border = borderColorState.value
+                        if (border.alpha > 0.005f) {
+                            val strokeWidth = 1.dp.toPx()
+                            val halfStroke = strokeWidth * 0.5f
+                            val borderCorner = (corner - halfStroke).coerceAtLeast(0f)
+                            drawRoundRect(
+                                color = border,
+                                topLeft = Offset(halfStroke, halfStroke),
+                                size = Size(
+                                    width = (size.width - strokeWidth).coerceAtLeast(0f),
+                                    height = (size.height - strokeWidth).coerceAtLeast(0f)
+                                ),
+                                cornerRadius = CornerRadius(borderCorner, borderCorner),
+                                style = Stroke(width = strokeWidth)
+                            )
+                        }
+                    }
                     .then(interactionModifier),
                 contentAlignment = Alignment.Center
             ) {
-                val mutedTint = contentColor.copy(alpha = 0.65f)
-                val metaContentColor = contentColor.copy(alpha = 0.9f)
-
                 // Gate incoming content visibility on container width readiness inside graphicsLayer
                 // so expanding/shrinking never reveals clipped text and triggers zero recompositions.
                 Row(
@@ -432,18 +492,18 @@ fun TopLeftMorphPill(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
+                    BasicText(
                         text = statusSnapshot.timeText,
                         style = timeTextStyle,
-                        color = contentColor,
+                        color = primaryTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
                     )
-                    Text(
+                    BasicText(
                         text = "·",
                         style = separatorTextStyle,
-                        color = mutedTint,
+                        color = mutedTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
@@ -452,25 +512,24 @@ fun TopLeftMorphPill(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(
+                        DeferredPillIcon(
                             imageVector = Icons.Rounded.BatteryStd,
-                            contentDescription = null,
-                            tint = mutedTint,
+                            tintProvider = mutedIconTintProvider,
                             modifier = Modifier.size(14.dp)
                         )
-                        Text(
+                        BasicText(
                             text = batteryText,
                             style = metaTextStyle,
-                            color = metaContentColor,
+                            color = metaTextColorProducer,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Clip
                         )
                     }
-                    Text(
+                    BasicText(
                         text = "·",
                         style = separatorTextStyle,
-                        color = mutedTint,
+                        color = mutedTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
@@ -479,20 +538,15 @@ fun TopLeftMorphPill(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Icon(
+                        DeferredPillIcon(
                             imageVector = Icons.Rounded.Notifications,
-                            contentDescription = null,
-                            tint = if (clampedNotifs > 0) {
-                                colorScheme.primary
-                            } else {
-                                mutedTint
-                            },
+                            tintProvider = notifIconTintProvider,
                             modifier = Modifier.size(14.dp)
                         )
-                        Text(
+                        BasicText(
                             text = notifText,
                             style = metaTextStyle,
-                            color = metaContentColor,
+                            color = metaTextColorProducer,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Clip
@@ -513,16 +567,15 @@ fun TopLeftMorphPill(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
+                    DeferredPillIcon(
                         imageVector = Icons.Rounded.Edit,
-                        contentDescription = null,
-                        tint = contentColor,
+                        tintProvider = primaryIconTintProvider,
                         modifier = Modifier.size(17.dp)
                     )
-                    Text(
+                    BasicText(
                         text = "Edit",
                         style = timeTextStyle,
-                        color = contentColor,
+                        color = primaryTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
@@ -542,16 +595,15 @@ fun TopLeftMorphPill(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
+                    DeferredPillIcon(
                         imageVector = Icons.Rounded.Check,
-                        contentDescription = null,
-                        tint = contentColor,
+                        tintProvider = primaryIconTintProvider,
                         modifier = Modifier.size(17.dp)
                     )
-                    Text(
+                    BasicText(
                         text = "Done",
                         style = timeTextStyle,
-                        color = contentColor,
+                        color = primaryTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
@@ -570,22 +622,53 @@ fun TopLeftMorphPill(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(
+                    DeferredPillIcon(
                         imageVector = Icons.Rounded.Settings,
-                        contentDescription = null,
-                        tint = contentColor,
+                        tintProvider = primaryIconTintProvider,
                         modifier = Modifier.size(18.dp)
                     )
-                    Text(
+                    BasicText(
                         text = "Settings",
                         style = timeTextStyle,
-                        color = contentColor,
+                        color = primaryTextColorProducer,
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Clip
                     )
                 }
             }
+        }
+    }
+}
+
+private class CachedTintFilter {
+    var color: Color = Color.Unspecified
+    var filter: ColorFilter? = null
+
+    fun filterFor(nextColor: Color): ColorFilter {
+        val existing = filter
+        if (existing != null && color == nextColor) return existing
+        val created = ColorFilter.tint(nextColor)
+        color = nextColor
+        filter = created
+        return created
+    }
+}
+
+@Composable
+private fun DeferredPillIcon(
+    imageVector: ImageVector,
+    tintProvider: () -> Color,
+    modifier: Modifier = Modifier
+) {
+    val painter = rememberVectorPainter(imageVector)
+    val filterCache = remember { CachedTintFilter() }
+    Canvas(modifier = modifier) {
+        with(painter) {
+            draw(
+                size = size,
+                colorFilter = filterCache.filterFor(tintProvider())
+            )
         }
     }
 }

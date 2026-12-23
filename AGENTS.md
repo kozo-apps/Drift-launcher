@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: `7` for `v0.1.0-alpha.7` (started at `1`; **strictly increment by `+1`** on every release).
-- **`versionName`**: `"0.1.0-alpha.7"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `8` for `v0.1.0-beta.1` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-beta.1"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -38,12 +38,12 @@ CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and 
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 7,
-  "versionName": "0.1.0-alpha.7",
-  "buildType": "debug"
+  "versionCode": 8,
+  "versionName": "0.1.0-beta.1",
+  "buildType": "release"
 }
 ```
-Required top-level keys: `packageName` (string), `versionCode` (integer), `versionName` (string), `buildType` (string).
+Required top-level keys: `packageName` (string), `versionCode` (integer), `versionName` (string), `buildType` (string, `"release"`).
 
 ### Required `AndroidManifest.xml` Declarations
 - Permissions:
@@ -62,9 +62,15 @@ Required top-level keys: `packageName` (string), `versionCode` (integer), `versi
   - Declared as `<service android:name=".service.LauncherNotificationListener" android:exported="false" android:label="@string/app_name" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">` with `<action android:name="android.service.notification.NotificationListenerService" />`.
   - Counts active non-ongoing notifications (excluding `FLAG_GROUP_SUMMARY` and `FLAG_FOREGROUND_SERVICE`) and falls back safely to `0` on error or listener disconnect.
 
-### Debug APK Build & Signing Policy
-- CI (`.github/workflows/debug-apk.yml`) runs `./gradlew testDebugUnitTest assembleDebug` using the standard `debug` build type.
-- **In-place upgrade caveat**: GitHub Actions runners generate an ephemeral debug keystore on every run. Consequently, APKs produced by separate CI runs have different signing certificates and **cannot be installed as in-place upgrades over one another** (uninstall first, or configure a persistent signing keystore secret in CI before distributing upgradeable builds).
+### Release APK Build, R8 Minification & Signing Policy
+- CI (`.github/workflows/release-apk.yml`) runs `./gradlew testDebugUnitTest testReleaseUnitTest assembleRelease --stacktrace` using the `release` build type with R8 code minification (`isMinifyEnabled = true`) and resource shrinking (`isShrinkResources = true`).
+- **Release signing env var policy**: `app/build.gradle.kts` defines `signingConfigs.create("release")` reading `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` strictly from `System.getenv(...)` (never hardcoded or logged). `buildTypes.release` attaches `signingConfig = signingConfigs.getByName("release")` only when all four env vars are non-blank and `KEYSTORE_PATH` points to an existing file, keeping local unsigned builds/tests and PR checks without secrets working cleanly.
+- **CI release signing enforcement**: Release triggers (`refs/tags/v*`, `workflow_dispatch`, and `push` to `main`) require GitHub Actions secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`; CI fails loudly if missing so unsigned releases are never published, verifies signed APKs via `apksigner verify --verbose`, and removes `$RUNNER_TEMP/release.keystore` in an `if: always()` step. Using a persistent release keystore enables in-place APK upgrades across releases.
+- **R8 keep rules (`app/proguard-rules.pro`)**: Must preserve `MainActivity`, `LauncherNotificationListener`, `com.madebykozo.driftlauncher.model.**` (including enum `values()`, `valueOf(String)`, and `getEntries()` used for DataStore string serialization), `com.madebykozo.driftlauncher.haptics.**`, `androidx.datastore.**` / `androidx.datastore.preferences.**`, `android.appwidget.**` (`AppWidgetHost`, `AppWidgetProviderInfo`, `AppWidgetHostView`), `androidx.graphics.shapes.**`, Kotlin Coroutines service-loaded dispatchers, and `Parcelable`/`Serializable` contracts.
+- **Compose compiler metrics (on-demand)**: Kotlin 2.2.21 enables Compose Strong Skipping by default; passing `-PcomposeCompilerReports=true` emits stability metrics and reports to `app/build/compose_compiler` without affecting standard builds.
+
+### High-Refresh-Rate Display Mode Invariant
+- `MainActivity` must request the highest supported display refresh rate matching the current physical display resolution (`Display.Mode` via `window.attributes.preferredDisplayModeId` and `preferredRefreshRate`) on high-refresh-rate devices (90Hz/120Hz+), guarded safely across API 26–36 so animations, physics glides, and touch gestures run natively at peak refresh rate rather than throttling to 60Hz.
 
 ### App Widget Binding Rule
 - **NEVER** declare or request `android.permission.BIND_APPWIDGET` as a normal runtime permission. `BIND_APPWIDGET` is a signature/privileged permission unavailable to third-party launchers.
@@ -107,10 +113,10 @@ Navigation pager direction (reversed):
 
 | Track | Agent / Focus | Owned Files / Packages |
 | --- | --- | --- |
-| **Track 1** | `@foundation` — Build, Manifest, Models, CI | `AGENTS.md`, `.gitignore`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `gradle/libs.versions.toml`, Gradle wrapper (`gradlew*`, `gradle/wrapper/*`), `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `app/src/main/res/**`, `model/Models.kt`, `haptics/HapticFeedbackController.kt`, `app/src/test/java/com/madebykozo/driftlauncher/haptics/`, `.github/workflows/debug-apk.yml` |
+| **Track 1** | `@foundation` — Build, Manifest, Models, CI | `AGENTS.md`, `.gitignore`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `gradle/libs.versions.toml`, Gradle wrapper (`gradlew*`, `gradle/wrapper/*`), `app/build.gradle.kts`, `app/proguard-rules.pro`, `app/src/main/AndroidManifest.xml`, `app/src/main/res/**`, `model/Models.kt`, `haptics/HapticFeedbackController.kt`, `app/src/test/java/com/madebykozo/driftlauncher/haptics/`, `.github/workflows/release-apk.yml` |
 | **Track 2** | `@data-usage` — Data & Usage Services | `data/LauncherPreferences.kt` (`drift_launcher_prefs`), `data/AppRepository.kt`, `data/UsageStatsRepository.kt` |
 | **Track 3** | `@physics-challenges` — Pure-Kotlin Domain & Tests | `domain/FloatingPhysicsEngine.kt`, `domain/SearchWavyMotion.kt`, `domain/ChallengeGenerator.kt`, plus JVM JUnit 4 tests in `app/src/test/java/com/madebykozo/driftlauncher/domain/` |
 | **Track 4** | `@theme-morph` — M3 Expressive Theme & Morph Bar | `ui/theme/Theme.kt`, `ui/theme/ExpressiveIconShapes.kt`, `ui/morph/MorphingActionBar.kt` |
 | **Track 5** | `@home-search` — Home, Search & Challenge UI | `ui/home/HomeScreen.kt`, `ui/home/ChallengeDialog.kt`, `ui/search/SearchScreen.kt` |
 | **Track 6** | `@widgets-settings` — Widgets Host & Settings UI | `ui/widgets/WidgetHostController.kt`, `ui/widgets/WidgetPage.kt`, `ui/settings/SettingsScreen.kt` |
-| **Integration** | App Entry & Verification | `MainActivity.kt` & root orchestration integrating Tracks 1–6, full `./gradlew testDebugUnitTest assembleDebug` verification |
+| **Integration** | App Entry & Verification | `MainActivity.kt` & root orchestration integrating Tracks 1–6, full `./gradlew testDebugUnitTest testReleaseUnitTest assembleRelease` verification |

@@ -1,8 +1,14 @@
 package com.madebykozo.driftlauncher.ui.theme
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Matrix as AndroidMatrix
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import android.graphics.RectF as AndroidRectF
 import android.util.LongSparseArray
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -12,9 +18,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -28,11 +34,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposePath
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.RoundedPolygon
@@ -40,6 +50,7 @@ import androidx.graphics.shapes.toPath
 import kotlin.math.roundToInt
 
 private const val MaxCachedShapePaths = 96
+private const val MaxCachedShapeBitmaps = 64
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ExpressiveIconPolygons: List<RoundedPolygon> = listOf(
@@ -62,9 +73,21 @@ data class CachedExpressiveShapePath(
     val totalLength: Float
 )
 
+private data class ShapeBitmapKey(
+    val safeIndex: Int,
+    val colorArgb: Int,
+    val sizePxInt: Int
+)
+
+private val ExpressiveIconAndroidUnitPaths: Array<AndroidPath> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    Array(ExpressiveIconPolygons.size) { index ->
+        ExpressiveIconPolygons[index].toPath()
+    }
+}
+
 private val ExpressiveIconUnitPaths: Array<Path> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     Array(ExpressiveIconPolygons.size) { index ->
-        ExpressiveIconPolygons[index].toPath().asComposePath()
+        AndroidPath(ExpressiveIconAndroidUnitPaths[index]).asComposePath()
     }
 }
 
@@ -72,6 +95,17 @@ private val shapePathCacheLock = Any()
 private val shapePathCache = LongSparseArray<CachedExpressiveShapePath>(MaxCachedShapePaths)
 private val shapePathEvictionRing = LongArray(MaxCachedShapePaths)
 private var shapePathRingCursor = 0
+
+private val shapeBitmapCacheLock = Any()
+private val shapeBitmapCache = object : LinkedHashMap<ShapeBitmapKey, ImageBitmap>(
+    MaxCachedShapeBitmaps + 1,
+    0.75f,
+    true
+) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<ShapeBitmapKey, ImageBitmap>?
+    ): Boolean = size > MaxCachedShapeBitmaps
+}
 
 private fun packShapePathKey(safeIndex: Int, widthPxInt: Int, heightPxInt: Int): Long {
     val w = widthPxInt.coerceIn(1, 0xFFFFF).toLong()
@@ -130,6 +164,73 @@ fun getCachedExpressiveShapePath(
     return created
 }
 
+fun getCachedExpressiveShapeBitmap(
+    shapeIndex: Int,
+    colorArgb: Int,
+    sizePxInt: Int
+): ImageBitmap {
+    val safeIndex = Math.floorMod(shapeIndex, ExpressiveIconPolygons.size)
+    val clampedSizePx = sizePxInt.coerceAtLeast(1)
+    val key = ShapeBitmapKey(
+        safeIndex = safeIndex,
+        colorArgb = colorArgb,
+        sizePxInt = clampedSizePx
+    )
+
+    synchronized(shapeBitmapCacheLock) {
+        val existing = shapeBitmapCache[key]
+        if (existing != null) return existing
+    }
+
+    val created = renderExpressiveShapeBitmap(
+        safeIndex = safeIndex,
+        colorArgb = colorArgb,
+        sizePxInt = clampedSizePx
+    )
+
+    synchronized(shapeBitmapCacheLock) {
+        val raced = shapeBitmapCache[key]
+        if (raced != null) return raced
+        shapeBitmapCache[key] = created
+        return created
+    }
+}
+
+private fun renderExpressiveShapeBitmap(
+    safeIndex: Int,
+    colorArgb: Int,
+    sizePxInt: Int
+): ImageBitmap {
+    val bitmap = Bitmap.createBitmap(sizePxInt, sizePxInt, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bitmap)
+    val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG or AndroidPaint.DITHER_FLAG).apply {
+        style = AndroidPaint.Style.FILL
+        color = colorArgb
+    }
+
+    // Leave a 1px transparent gutter so GPU bilinear sampling during arbitrary rotationZ never clips tangent edges.
+    val insetPx = if (sizePxInt >= 4) 1f else 0f
+    val drawSpan = (sizePxInt - insetPx * 2f).coerceAtLeast(1f)
+    val scaledPath = AndroidPath(ExpressiveIconAndroidUnitPaths[safeIndex])
+    val matrix = AndroidMatrix()
+    matrix.setScale(drawSpan, drawSpan)
+    scaledPath.transform(matrix)
+
+    val bounds = AndroidRectF()
+    @Suppress("DEPRECATION")
+    scaledPath.computeBounds(bounds, true)
+    val targetCenter = sizePxInt * 0.5f
+    scaledPath.offset(
+        targetCenter - bounds.centerX(),
+        targetCenter - bounds.centerY()
+    )
+
+    canvas.drawPath(scaledPath, paint)
+    val imageBitmap = bitmap.asImageBitmap()
+    imageBitmap.prepareToDraw()
+    return imageBitmap
+}
+
 @Immutable
 private class CachedExpressivePolygonShape(
     private val safeIndex: Int
@@ -184,21 +285,43 @@ fun ExpressiveAppIcon(
     shapeRotationDegreesProvider: (() -> Float)? = null,
     monochrome: Boolean = false
 ) {
-    val shape = rememberExpressiveIconShape(shapeIndex)
+    val density = LocalDensity.current
+    val sizePxInt = with(density) { size.roundToPx().coerceAtLeast(1) }
+    val colorArgb = containerColor.toArgb()
+    val shapeBitmap = remember(shapeIndex, colorArgb, sizePxInt) {
+        getCachedExpressiveShapeBitmap(
+            shapeIndex = shapeIndex,
+            colorArgb = colorArgb,
+            sizePxInt = sizePxInt
+        )
+    }
 
     Box(
         modifier = modifier.size(size),
         contentAlignment = Alignment.Center
     ) {
-        Box(
+        // Hardware-textured silhouette quad rotated strictly on GPU RenderNode with zero stencil clipping or path tessellation.
+        Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
                     rotationZ = shapeRotationDegreesProvider?.invoke() ?: shapeRotationDegrees
                 }
-                .clip(shape)
-                .background(containerColor)
-        )
+        ) {
+            val dstWidth = this.size.width.roundToInt().coerceAtLeast(1)
+            val dstHeight = this.size.height.roundToInt().coerceAtLeast(1)
+            if (shapeBitmap.width == dstWidth && shapeBitmap.height == dstHeight) {
+                drawImage(
+                    image = shapeBitmap,
+                    topLeft = Offset.Zero
+                )
+            } else {
+                drawImage(
+                    image = shapeBitmap,
+                    dstSize = IntSize(dstWidth, dstHeight)
+                )
+            }
+        }
 
         if (icon != null) {
             val imageModifier = if (iconSize != null) {

@@ -10,7 +10,9 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.expressiveLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import com.madebykozo.driftlauncher.model.ThemeMode
 
@@ -85,22 +87,34 @@ fun DriftLauncherTheme(
 ) {
     val darkTheme = isDarkThemeActive(themeMode)
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
 
-    val colorScheme = when {
-        darkTheme && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            dynamicDarkColorScheme(context).copy(
-                background = DarkGridBackgroundColor,
-                surface = DarkGridBackgroundColor,
-                surfaceContainerLowest = DarkSurfaceContainerLowest,
-                surfaceContainerLow = DarkSurfaceContainerLow,
-                surfaceContainer = DarkSurfaceContainer,
-                surfaceContainerHigh = DarkSurfaceContainerHigh,
-                surfaceContainerHighest = DarkSurfaceContainerHighest
-            )
-        }
-        darkTheme -> ExpressiveDarkGridColorScheme
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            dynamicLightColorScheme(context).copy(
+    val colorScheme = remember(darkTheme, dynamicColor, context, configuration) {
+        when {
+            darkTheme && dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                dynamicDarkColorScheme(context).copy(
+                    background = DarkGridBackgroundColor,
+                    surface = DarkGridBackgroundColor,
+                    surfaceContainerLowest = DarkSurfaceContainerLowest,
+                    surfaceContainerLow = DarkSurfaceContainerLow,
+                    surfaceContainer = DarkSurfaceContainer,
+                    surfaceContainerHigh = DarkSurfaceContainerHigh,
+                    surfaceContainerHighest = DarkSurfaceContainerHighest
+                )
+            }
+            darkTheme -> ExpressiveDarkGridColorScheme
+            dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+                dynamicLightColorScheme(context).copy(
+                    background = LightGridBackgroundColor,
+                    surface = LightGridBackgroundColor,
+                    surfaceContainerLowest = LightSurfaceContainerLowest,
+                    surfaceContainerLow = LightSurfaceContainerLow,
+                    surfaceContainer = LightSurfaceContainer,
+                    surfaceContainerHigh = LightSurfaceContainerHigh,
+                    surfaceContainerHighest = LightSurfaceContainerHighest
+                )
+            }
+            else -> expressiveLightColorScheme().copy(
                 background = LightGridBackgroundColor,
                 surface = LightGridBackgroundColor,
                 surfaceContainerLowest = LightSurfaceContainerLowest,
@@ -110,15 +124,6 @@ fun DriftLauncherTheme(
                 surfaceContainerHighest = LightSurfaceContainerHighest
             )
         }
-        else -> expressiveLightColorScheme().copy(
-            background = LightGridBackgroundColor,
-            surface = LightGridBackgroundColor,
-            surfaceContainerLowest = LightSurfaceContainerLowest,
-            surfaceContainerLow = LightSurfaceContainerLow,
-            surfaceContainer = LightSurfaceContainer,
-            surfaceContainerHigh = LightSurfaceContainerHigh,
-            surfaceContainerHighest = LightSurfaceContainerHighest
-        )
     }
 
     MaterialExpressiveTheme(

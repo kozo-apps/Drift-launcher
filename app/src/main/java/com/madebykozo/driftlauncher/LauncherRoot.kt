@@ -139,20 +139,6 @@ fun LauncherRoot(
     // and passed down as a lambda so LauncherRoot never recomposes at 60-90 FPS.
     val sharedRotationDegreesState = remember { mutableFloatStateOf(0f) }
     val sharedRotationDegreesProvider = remember { { sharedRotationDegreesState.floatValue } }
-    LaunchedEffect(Unit) {
-        var lastFrameNanos = 0L
-        while (isActive) {
-            withFrameNanos { frameNanos ->
-                if (lastFrameNanos != 0L) {
-                    val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
-                        .coerceIn(0f, 0.1f)
-                    sharedRotationDegreesState.floatValue =
-                        (sharedRotationDegreesState.floatValue + dtSeconds * SHARED_ROTATION_DEG_PER_SECOND) % 360f
-                }
-                lastFrameNanos = frameNanos
-            }
-        }
-    }
 
     // Prune uninstalled packages from saved preferences whenever installed app inventory refreshes.
     LaunchedEffect(allApps) {
@@ -255,7 +241,38 @@ fun LauncherRoot(
     var pendingChallenge by remember { mutableStateOf<PendingChallenge?>(null) }
 
     // Shared Home app centers reported by HomeScreen for smooth Search open/close glides.
-    var homeAppPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
+    // Stored in a state holder (read only when SearchScreen is mounted) so updates never recompose LauncherRoot while idle.
+    val homeAppPositionsState = remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
+    val onHomeAppPositionsChanged = remember {
+        { positions: Map<String, Offset> ->
+            homeAppPositionsState.value = positions
+        }
+    }
+
+    val isRotationActive by remember(pagerState) {
+        derivedStateOf {
+            isActivityResumed &&
+                !isSettingsOpen &&
+                (pagerState.currentPage == PAGE_HOME ||
+                    pagerState.isScrollInProgress ||
+                    isSearchOverlayMounted)
+        }
+    }
+    LaunchedEffect(isRotationActive) {
+        if (!isRotationActive) return@LaunchedEffect
+        var lastFrameNanos = 0L
+        while (isActive) {
+            withFrameNanos { frameNanos ->
+                if (lastFrameNanos != 0L) {
+                    val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                        .coerceIn(0f, 0.1f)
+                    sharedRotationDegreesState.floatValue =
+                        (sharedRotationDegreesState.floatValue + dtSeconds * SHARED_ROTATION_DEG_PER_SECOND) % 360f
+                }
+                lastFrameNanos = frameNanos
+            }
+        }
+    }
 
     fun openSearch(mode: SearchMode) {
         searchMode = mode
@@ -510,6 +527,7 @@ fun LauncherRoot(
                 isDarkTheme = darkTheme,
                 touchPositionProvider = touchWarpPositionProvider,
                 warpIntensityProvider = touchWarpIntensityProvider,
+                isPaused = isSettingsOpen || !isActivityResumed,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -576,9 +594,7 @@ fun LauncherRoot(
                         },
                         onNavBarPressChanged = { pressed -> isPillPressed = pressed },
                         onTouchWarpChanged = onTouchWarpChanged,
-                        onHomeAppPositionsChanged = { positions ->
-                            homeAppPositions = positions
-                        },
+                        onHomeAppPositionsChanged = onHomeAppPositionsChanged,
                         getAppIcon = getAppIcon,
                         onLaunchFloatingApp = ::launchWithFriction,
                         onLaunchEssentialApp = { app -> appRepository.launchApp(app) },
@@ -595,7 +611,7 @@ fun LauncherRoot(
                     searchMode = searchMode,
                     allApps = allApps,
                     homePackages = settings.homePackages,
-                    homeAppPositions = homeAppPositions,
+                    homeAppPositions = homeAppPositionsState.value,
                     searchQuery = searchQuery,
                     cachedImeHeightDp = settings.cachedImeHeightDp,
                     cachedImeHeightPx = settings.cachedImeHeightPx,

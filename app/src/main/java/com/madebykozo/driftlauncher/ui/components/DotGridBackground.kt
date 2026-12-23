@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
@@ -59,26 +60,35 @@ private val WanderingLineStrokeWidth = 1.4.dp
 private const val WanderingSegmentDurationMs = 1600f
 private const val MaxTrailSegments = 7
 private const val MaxWanderingLineAlpha = 0.45f
+private const val PiFloat = PI.toFloat()
 
 private val DarkGridHighlightDotColor = Color(0xFF7D8294)
 private val LightGridHighlightDotColor = Color(0xFF747A8A)
+
+private val AnchorSpringSpec = spring<Offset>(
+    dampingRatio = 0.85f,
+    stiffness = 420f
+)
+private val WarpSpringSpec = spring<Float>(
+    dampingRatio = 0.72f,
+    stiffness = 200f
+)
 
 // Peak of (1 - t)^2 * sin(PI * t) on [0, 1] occurs near t = 0.273 with value ~0.4005.
 private const val FalloffPeakNormalization = 0.4005f
 
 private class StaticGridBitmapCache {
-    private var bitmap: Bitmap? = null
     private var imageBitmap: ImageBitmap? = null
     private var cachedWidthPx: Int = 0
     private var cachedHeightPx: Int = 0
-    private var cachedDarkTheme: Boolean = false
+    private var cachedBackgroundArgb: Int = 0
+    private var cachedBaseDotArgb: Int = 0
     private var cachedSpacingPx: Float = 0f
     private var cachedBaseRadiusPx: Float = 0f
 
     fun getOrBuild(
         widthPx: Int,
         heightPx: Int,
-        isDarkTheme: Boolean,
         spacingPx: Float,
         baseRadiusPx: Float,
         backgroundColor: Color,
@@ -86,12 +96,15 @@ private class StaticGridBitmapCache {
     ): ImageBitmap? {
         if (widthPx <= 0 || heightPx <= 0 || spacingPx <= 0f) return null
 
+        val backgroundArgb = backgroundColor.toArgb()
+        val baseDotArgb = baseDotColor.toArgb()
         val existing = imageBitmap
         if (
             existing != null &&
             cachedWidthPx == widthPx &&
             cachedHeightPx == heightPx &&
-            cachedDarkTheme == isDarkTheme &&
+            cachedBackgroundArgb == backgroundArgb &&
+            cachedBaseDotArgb == baseDotArgb &&
             cachedSpacingPx == spacingPx &&
             cachedBaseRadiusPx == baseRadiusPx
         ) {
@@ -100,11 +113,11 @@ private class StaticGridBitmapCache {
 
         val newBitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val androidCanvas = AndroidCanvas(newBitmap)
-        androidCanvas.drawColor(backgroundColor.toArgb())
+        androidCanvas.drawColor(backgroundArgb)
 
         val dotPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             style = AndroidPaint.Style.FILL
-            color = baseDotColor.toArgb()
+            color = baseDotArgb
         }
 
         val maxCol = (widthPx / spacingPx).toInt() + 1
@@ -122,24 +135,25 @@ private class StaticGridBitmapCache {
                 }
             }
         }
-        newBitmap.prepareToDraw()
 
         val newImageBitmap = newBitmap.asImageBitmap()
-        bitmap = newBitmap
+        newImageBitmap.prepareToDraw()
         imageBitmap = newImageBitmap
         cachedWidthPx = widthPx
         cachedHeightPx = heightPx
-        cachedDarkTheme = isDarkTheme
+        cachedBackgroundArgb = backgroundArgb
+        cachedBaseDotArgb = baseDotArgb
         cachedSpacingPx = spacingPx
         cachedBaseRadiusPx = baseRadiusPx
         return newImageBitmap
     }
 
     fun clear() {
-        bitmap = null
         imageBitmap = null
         cachedWidthPx = 0
         cachedHeightPx = 0
+        cachedBackgroundArgb = 0
+        cachedBaseDotArgb = 0
         cachedSpacingPx = 0f
         cachedBaseRadiusPx = 0f
     }
@@ -311,7 +325,7 @@ private fun computeWarpedDotOffset(
     val dist = sqrt(distSq)
     val t = (dist / radiusPx).coerceIn(0f, 1f)
     val oneMinusT = 1f - t
-    val rawFalloff = oneMinusT * oneMinusT * sin(t * PI).toFloat()
+    val rawFalloff = oneMinusT * oneMinusT * sin(t * PiFloat)
     val normalizedFalloff = (rawFalloff / FalloffPeakNormalization).coerceIn(0f, 1f)
     val push = maxDisplacementPx * normalizedFalloff
     val invDist = 1f / dist
@@ -327,7 +341,8 @@ fun DotGridBackground(
     touchPositionProvider: () -> Offset?,
     warpIntensityProvider: () -> Float,
     modifier: Modifier = Modifier,
-    gridSpacingDp: Dp = GRID_SPACING_DP.dp
+    gridSpacingDp: Dp = GRID_SPACING_DP.dp,
+    isPaused: Boolean = false
 ) {
     val backgroundColor = if (isDarkTheme) DarkGridBackgroundColor else LightGridBackgroundColor
     val baseDotColor = if (isDarkTheme) DarkGridDotColor else LightGridDotColor
@@ -349,9 +364,13 @@ fun DotGridBackground(
 
     val wanderingLineState = remember { WanderingLineState() }
 
-    LaunchedEffect(visibleCols, visibleRows) {
+    LaunchedEffect(visibleCols, visibleRows, isPaused) {
         if (visibleCols < 2 || visibleRows < 2) {
             wanderingLineState.clear()
+            return@LaunchedEffect
+        }
+        if (isPaused) {
+            // Freeze exact trail & progress without scheduling VSync frames while offscreen/backgrounded.
             return@LaunchedEffect
         }
 
@@ -441,11 +460,19 @@ fun DotGridBackground(
     val latestTouchProvider = rememberUpdatedState(touchPositionProvider)
     val latestWarpProvider = rememberUpdatedState(warpIntensityProvider)
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isPaused) {
+        if (isPaused) {
+            if (warpAnim.value != 0f) {
+                warpAnim.snapTo(0f)
+            }
+            return@LaunchedEffect
+        }
+
         var wasTouching = false
+        var lastTargetAnchor: Offset? = null
         var anchorJob: Job? = null
         var warpJob: Job? = null
-        var lastTargetWarp = 0f
+        var lastTargetWarp = warpAnim.value
 
         snapshotFlow {
             latestTouchProvider.value() to latestWarpProvider.value()
@@ -456,22 +483,24 @@ fun DotGridBackground(
                 val isFreshTouch = !wasTouching || !hasAnchorState.value
                 hasAnchorState.value = true
                 wasTouching = true
-                anchorJob?.cancel()
                 if (isFreshTouch) {
+                    anchorJob?.cancel()
+                    anchorJob = null
+                    lastTargetAnchor = touchPos
                     anchorAnim.snapTo(touchPos)
-                } else {
+                } else if (lastTargetAnchor != touchPos) {
+                    lastTargetAnchor = touchPos
+                    anchorJob?.cancel()
                     anchorJob = launch {
                         anchorAnim.animateTo(
                             targetValue = touchPos,
-                            animationSpec = spring(
-                                dampingRatio = 0.85f,
-                                stiffness = 420f
-                            )
+                            animationSpec = AnchorSpringSpec
                         )
                     }
                 }
             } else {
                 wasTouching = false
+                lastTargetAnchor = null
             }
 
             if (targetWarp != lastTargetWarp || warpAnim.targetValue != targetWarp) {
@@ -480,19 +509,18 @@ fun DotGridBackground(
                 warpJob = launch {
                     warpAnim.animateTo(
                         targetValue = targetWarp,
-                        animationSpec = spring(
-                            dampingRatio = 0.72f,
-                            stiffness = 200f
-                        )
+                        animationSpec = WarpSpringSpec
                     )
                 }
             }
         }
     }
 
+    // Isolate background redraws onto a dedicated RenderNode so wandering-line/warp invalidations never dirty foreground display lists.
     Canvas(
         modifier = modifier
             .fillMaxSize()
+            .graphicsLayer {}
             .onSizeChanged { intSize ->
                 if (spacingPxForBounds > 0f) {
                     val cols = ((intSize.width / spacingPxForBounds - 0.5f).toInt() + 1).coerceAtLeast(0)
@@ -513,7 +541,6 @@ fun DotGridBackground(
         val staticGridBitmap = staticGridCache.getOrBuild(
             widthPx = canvasWidthPx,
             heightPx = canvasHeightPx,
-            isDarkTheme = isDarkTheme,
             spacingPx = spacingPx,
             baseRadiusPx = baseRadiusPx,
             backgroundColor = backgroundColor,
@@ -527,19 +554,26 @@ fun DotGridBackground(
         }
 
         val animatedWarp = warpAnim.value
-        val hasAnchor = hasAnchorState.value
-        val anchor = if (hasAnchor) anchorAnim.value else Offset.Zero
-        val applyWarp = hasAnchor && abs(animatedWarp) > 0.001f
+        val applyWarp = abs(animatedWarp) > 0.001f && hasAnchorState.value
 
-        val anchorX = anchor.x
-        val anchorY = anchor.y
-        val radiusPx = WarpInfluenceRadius.toPx()
-        val radiusSq = radiusPx * radiusPx
-        val maxDisplacementPx = MaxWarpDisplacement.toPx() * animatedWarp
-        val positiveWarp = animatedWarp.coerceIn(0f, 1f)
-        val maskRadius = radiusPx + baseRadiusPx * 2.5f
+        var anchorX = 0f
+        var anchorY = 0f
+        var radiusPx = 0f
+        var radiusSq = 0f
+        var maxDisplacementPx = 0f
+        var positiveWarp = 0f
+        var maskRadius = 0f
 
         if (applyWarp) {
+            val anchor = anchorAnim.value
+            anchorX = anchor.x
+            anchorY = anchor.y
+            radiusPx = WarpInfluenceRadius.toPx()
+            radiusSq = radiusPx * radiusPx
+            maxDisplacementPx = MaxWarpDisplacement.toPx() * animatedWarp
+            positiveWarp = animatedWarp.coerceIn(0f, 1f)
+            maskRadius = radiusPx + baseRadiusPx * 2.5f
+
             // Erase only static dots inside the warp influence circle before redrawing warped dots.
             drawCircle(
                 color = backgroundColor,
@@ -662,7 +696,7 @@ fun DotGridBackground(
                     val dist = sqrt(distSq)
                     val t = (dist / radiusPx).coerceIn(0f, 1f)
                     val oneMinusT = 1f - t
-                    val rawFalloff = oneMinusT * oneMinusT * sin(t * PI).toFloat()
+                    val rawFalloff = oneMinusT * oneMinusT * sin(t * PiFloat)
                     normalizedFalloff = (rawFalloff / FalloffPeakNormalization).coerceIn(0f, 1f)
                     val push = maxDisplacementPx * normalizedFalloff
                     val invDist = 1f / dist

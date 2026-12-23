@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -46,6 +47,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyPreferredHighRefreshRate()
         applySystemBarStyle(darkTheme = true)
         applyFullScreenMode(isFullScreen = currentFullScreen)
 
@@ -84,6 +86,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyPreferredHighRefreshRate()
         applyFullScreenMode(currentFullScreen)
         appRepository.refreshApps()
         resumeTick++
@@ -92,6 +95,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            applyPreferredHighRefreshRate()
             applyFullScreenMode(currentFullScreen)
         }
     }
@@ -112,6 +116,38 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         if (intent.hasCategory(Intent.CATEGORY_HOME) || intent.action == Intent.ACTION_MAIN) {
             homePressTick++
+        }
+    }
+
+    private fun applyPreferredHighRefreshRate() {
+        runCatching {
+            val activeDisplay: Display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display ?: return
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay ?: return
+            }
+            val currentMode = activeDisplay.mode ?: return
+            val supportedModes = activeDisplay.supportedModes
+            if (supportedModes.isNullOrEmpty()) return
+
+            val bestMode = supportedModes
+                .asSequence()
+                .filter { mode ->
+                    mode.physicalWidth == currentMode.physicalWidth &&
+                        mode.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: return
+
+            val params = window.attributes
+            if (params.preferredDisplayModeId != bestMode.modeId ||
+                params.preferredRefreshRate != bestMode.refreshRate
+            ) {
+                params.preferredDisplayModeId = bestMode.modeId
+                params.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = params
+            }
         }
     }
 

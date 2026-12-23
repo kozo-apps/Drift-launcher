@@ -92,3 +92,13 @@ data class CodingMcqQuestion(
     val options: List<String>,
     val correctIndex: Int
 ) : ChallengeQuestion
+
+@Immutable
+data class ImmutableListHolder<T>(
+    val items: List<T> = emptyList()
+)
+
+@Immutable
+data class ImmutableMapHolder<K, V>(
+    val entries: Map<K, V> = emptyMap()
+)

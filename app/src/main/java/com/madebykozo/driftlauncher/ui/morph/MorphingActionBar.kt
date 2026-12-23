@@ -1,12 +1,11 @@
 package com.madebykozo.driftlauncher.ui.morph
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -25,12 +24,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -40,15 +39,15 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,13 +57,21 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp as lerpColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -81,7 +88,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.model.MorphBarMode
@@ -104,6 +110,9 @@ private val UninstallBarInkColor = Color(0xFF7D2420)
 private val UninstallBarPlaceholderColor = Color(0x997D2420)
 private val UninstallBarBorderColor = Color(0x33B3261E)
 
+private val MorphBarInkColorFilter = ColorFilter.tint(MorphBarInkColor)
+private val UninstallBarInkColorFilter = ColorFilter.tint(UninstallBarInkColor)
+
 private val MorphBarActionHeight = 70.dp
 private val MorphBarSearchInputHeight = 64.dp
 private val MorphBarCircleWidth = 70.dp
@@ -117,7 +126,7 @@ private const val MorphSearchOpenDurationMs = 560
 private const val MorphSearchCloseDurationMs = 440
 private const val MorphWidgetPillDurationMs = 520
 private const val MorphUninstallTintDurationMs = 420
-private const val MorphHoldTrackDurationMs = 48
+private const val MorphHoldReleaseDurationMs = 220
 private const val MorphElevationDurationMs = 480
 private const val PopulatedAddPanelHoldMs = 1200L
 private const val SearchHoldTapGraceMs = 80L
@@ -132,6 +141,10 @@ private class ImeSessionHolder {
     var hasRealImeShownDuringSession: Boolean = false
     var activeTargetImePx: Float = 0f
     var closingAnchorImePx: Float = 0f
+}
+
+private class HoldAnimationHolder {
+    var resetJob: Job? = null
 }
 
 @Composable
@@ -218,7 +231,9 @@ fun MorphingActionBar(
         label = "morphBarWidgetPillFactor"
     )
 
-    val shadowElevation by animateDpAsState(
+    // Never read shadowElevationState.value, holdVisualProgressAnim.value, or uninstallTintAnim.value
+    // in composition; all are read strictly inside graphicsLayer/drawWithContent/Canvas/ColorProducer.
+    val shadowElevationState = animateDpAsState(
         targetValue = if (isLightTheme) 8.dp else 6.dp,
         animationSpec = tween(
             durationMillis = MorphElevationDurationMs,
@@ -227,83 +242,27 @@ fun MorphingActionBar(
         label = "morphBarElevation"
     )
 
-    var searchHoldProgress by remember { mutableFloatStateOf(0f) }
+    val holdVisualProgressAnim = remember { Animatable(0f) }
+    val holdAnimHolder = remember { HoldAnimationHolder() }
     var isSearchCirclePressed by remember { mutableStateOf(false) }
 
-    val colorAnimDurationMs = if (searchHoldProgress > 0f && !isUninstallSearch) {
-        MorphHoldTrackDurationMs
-    } else {
-        MorphUninstallTintDurationMs
+    val uninstallTintAnim = remember { Animatable(if (isUninstallSearch) 1f else 0f) }
+    LaunchedEffect(isUninstallSearch) {
+        uninstallTintAnim.animateTo(
+            targetValue = if (isUninstallSearch) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = MorphUninstallTintDurationMs,
+                easing = FastOutSlowInEasing
+            )
+        )
     }
 
-    val surfaceColor by animateColorAsState(
-        targetValue = when {
-            isUninstallSearch -> UninstallBarSurfaceColor
-            searchHoldProgress > 0f -> lerpColor(
-                MorphBarSurfaceColor,
-                UninstallBarSurfaceColor,
-                searchHoldProgress
-            )
-            else -> MorphBarSurfaceColor
-        },
-        animationSpec = tween(
-            durationMillis = colorAnimDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "morphBarSurfaceColor"
-    )
-
-    val inkColor by animateColorAsState(
-        targetValue = when {
-            isUninstallSearch -> UninstallBarInkColor
-            searchHoldProgress > 0f -> lerpColor(
-                MorphBarInkColor,
-                UninstallBarInkColor,
-                searchHoldProgress
-            )
-            else -> MorphBarInkColor
-        },
-        animationSpec = tween(
-            durationMillis = colorAnimDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "morphBarInkColor"
-    )
-
-    val placeholderColor by animateColorAsState(
-        targetValue = if (isUninstallSearch) {
-            UninstallBarPlaceholderColor
-        } else {
-            MorphBarPlaceholderColor
-        },
-        animationSpec = tween(
-            durationMillis = MorphUninstallTintDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "morphBarPlaceholderColor"
-    )
-
     val baseBorderColor = if (isLightTheme) MorphBarLightBorderColor else Color.Transparent
-    val borderColor by animateColorAsState(
-        targetValue = when {
-            isUninstallSearch -> UninstallBarBorderColor
-            searchHoldProgress > 0f -> lerpColor(
-                baseBorderColor,
-                UninstallBarBorderColor,
-                searchHoldProgress
-            )
-            else -> baseBorderColor
-        },
-        animationSpec = tween(
-            durationMillis = colorAnimDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "morphBarBorderColor"
-    )
-    val borderStroke = if (borderColor.alpha > 0.005f) {
-        BorderStroke(1.dp, borderColor)
+    val staticInkColor = if (isUninstallSearch) UninstallBarInkColor else MorphBarInkColor
+    val staticPlaceholderColor = if (isUninstallSearch) {
+        UninstallBarPlaceholderColor
     } else {
-        null
+        MorphBarPlaceholderColor
     }
 
     val interactionSource = remember { MutableInteractionSource() }
@@ -323,6 +282,8 @@ fun MorphingActionBar(
 
     DisposableEffect(Unit) {
         onDispose {
+            holdAnimHolder.resetJob?.cancel()
+            holdAnimHolder.resetJob = null
             latestHaptics.cancelHold()
             latestOnPressStateChanged(false)
         }
@@ -356,26 +317,36 @@ fun MorphingActionBar(
 
     LaunchedEffect(isSearchActive, isWidgetActionTarget) {
         if (isSearchActive || isWidgetActionTarget) {
-            if (searchHoldProgress > 0f || isSearchCirclePressed) {
-                searchHoldProgress = 0f
+            holdAnimHolder.resetJob?.cancel()
+            holdAnimHolder.resetJob = null
+            if (holdVisualProgressAnim.value > 0f || isSearchCirclePressed) {
+                holdVisualProgressAnim.snapTo(0f)
                 isSearchCirclePressed = false
                 latestHaptics.cancelHold()
             }
         }
     }
 
-    val holdScaleState = animateFloatAsState(
-        targetValue = if (!isSearchActive && !isWidgetActionTarget && searchHoldProgress > 0f) {
-            1f + 0.08f * searchHoldProgress
-        } else {
-            1f
-        },
-        animationSpec = tween(
-            durationMillis = if (searchHoldProgress > 0f) MorphHoldTrackDurationMs else 220,
-            easing = FastOutSlowInEasing
-        ),
-        label = "morphBarHoldScale"
-    )
+    val tintFractionProvider = remember(isSearchActive, isWidgetActionTarget) {
+        {
+            val holdFrac = if (!isSearchActive && !isWidgetActionTarget) {
+                holdVisualProgressAnim.value
+            } else {
+                0f
+            }
+            maxOf(uninstallTintAnim.value, holdFrac).coerceIn(0f, 1f)
+        }
+    }
+    val inkColorProducer = remember(tintFractionProvider) {
+        ColorProducer {
+            val t = tintFractionProvider()
+            when {
+                t <= 0.001f -> MorphBarInkColor
+                t >= 0.999f -> UninstallBarInkColor
+                else -> lerpColor(MorphBarInkColor, UninstallBarInkColor, t)
+            }
+        }
+    }
 
     val isClosedAtRest by remember(isSearchActive) {
         derivedStateOf { !isSearchActive && searchProgressState.value <= 0.001f }
@@ -553,15 +524,19 @@ fun MorphingActionBar(
         }
 
         fun computeCurrentWidthPx(): Float {
-            val widgetFraction = latestWidgetPageFractionProvider().coerceIn(0f, 1f)
             val searchProgress = searchProgressState.value.coerceIn(0f, 1f)
             val pillFactor = widgetPillFactorState.value.coerceIn(0f, 1f)
-            val effectiveAddExpansion = (widgetFraction * pillFactor).coerceIn(0f, 1f)
-            val pagerMorphedWidthPx = lerpFloat(
-                start = circleWidthPx,
-                stop = addPanelPillWidthPx,
-                fraction = effectiveAddExpansion
-            )
+            val pagerMorphedWidthPx = if (pillFactor > 0.0001f) {
+                val widgetFraction = latestWidgetPageFractionProvider().coerceIn(0f, 1f)
+                val effectiveAddExpansion = (widgetFraction * pillFactor).coerceIn(0f, 1f)
+                lerpFloat(
+                    start = circleWidthPx,
+                    stop = addPanelPillWidthPx,
+                    fraction = effectiveAddExpansion
+                )
+            } else {
+                circleWidthPx
+            }
             return lerpFloat(
                 start = pagerMorphedWidthPx,
                 stop = expandedSearchWidthPx,
@@ -574,8 +549,19 @@ fun MorphingActionBar(
             return lerpFloat(actionHeightPx, searchInputHeightPx, searchProgress)
         }
 
-        val surfaceModifier = Modifier
-            .offset {
+        val typography = MaterialTheme.typography
+        val addPanelTextStyle = remember(typography) {
+            typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+        }
+        val searchInputTextStyle = remember(typography, staticInkColor) {
+            typography.bodyLarge.copy(color = staticInkColor)
+        }
+
+        // Translation, hold scale, shadow elevation, and circle clipping run strictly in graphicsLayer
+        // (draw/layer phase) so nav-bar drift, pager swipes, search rise/close, and IME reconcile
+        // trigger zero recompositions and zero placement spikes.
+        val pillModifier = Modifier
+            .graphicsLayer {
                 val widgetFraction = latestWidgetPageFractionProvider().coerceIn(0f, 1f)
                 val searchProgress = searchProgressState.value.coerceIn(0f, 1f)
                 val currentWidthPx = computeCurrentWidthPx()
@@ -603,15 +589,20 @@ fun MorphingActionBar(
                 val searchTargetBottomPx = maxOf(reconciledImeAnim.value, navBarBottomPx) + bottomMarginPx
                 val currentBottomPx = lerpFloat(restingBottomPx, searchTargetBottomPx, searchProgress)
 
-                IntOffset(
-                    x = xOffsetPx.roundToInt(),
-                    y = -currentBottomPx.roundToInt()
-                )
-            }
-            .graphicsLayer {
-                val scale = holdScaleState.value
-                scaleX = scale
-                scaleY = scale
+                translationX = xOffsetPx
+                translationY = -currentBottomPx
+
+                val holdScale = if (!isSearchActive && !isWidgetActionTarget) {
+                    1f + 0.08f * holdVisualProgressAnim.value
+                } else {
+                    1f
+                }
+                scaleX = holdScale
+                scaleY = holdScale
+
+                shadowElevation = shadowElevationState.value.toPx()
+                shape = CircleShape
+                clip = true
             }
             .layout { measurable, _ ->
                 val widthPx = computeCurrentWidthPx().roundToInt().coerceAtLeast(0)
@@ -621,19 +612,46 @@ fun MorphingActionBar(
                     placeable.placeRelative(0, 0)
                 }
             }
+            .drawWithContent {
+                val tintFraction = tintFractionProvider()
+                val bgColor = when {
+                    tintFraction <= 0.001f -> MorphBarSurfaceColor
+                    tintFraction >= 0.999f -> UninstallBarSurfaceColor
+                    else -> lerpColor(MorphBarSurfaceColor, UninstallBarSurfaceColor, tintFraction)
+                }
+                val corner = size.height * 0.5f
+                drawRoundRect(
+                    color = bgColor,
+                    cornerRadius = CornerRadius(corner, corner)
+                )
 
-        Surface(
-            modifier = surfaceModifier,
-            shape = CircleShape,
-            color = surfaceColor,
-            contentColor = inkColor,
-            border = borderStroke,
-            shadowElevation = shadowElevation
-        ) {
+                drawContent()
+
+                val borderColor = when {
+                    tintFraction <= 0.001f -> baseBorderColor
+                    tintFraction >= 0.999f -> UninstallBarBorderColor
+                    else -> lerpColor(baseBorderColor, UninstallBarBorderColor, tintFraction)
+                }
+                if (borderColor.alpha > 0.005f) {
+                    val strokeWidth = 1.dp.toPx()
+                    val halfStroke = strokeWidth * 0.5f
+                    val borderCorner = (corner - halfStroke).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = Offset(halfStroke, halfStroke),
+                        size = Size(
+                            width = (size.width - strokeWidth).coerceAtLeast(0f),
+                            height = (size.height - strokeWidth).coerceAtLeast(0f)
+                        ),
+                        cornerRadius = CornerRadius(borderCorner, borderCorner),
+                        style = Stroke(width = strokeWidth)
+                    )
+                }
+            }
+
+        CompositionLocalProvider(LocalContentColor provides staticInkColor) {
             Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape),
+                modifier = pillModifier,
                 contentAlignment = Alignment.Center
             ) {
                 if (showActionContent) {
@@ -679,7 +697,13 @@ fun MorphingActionBar(
                                     interactionSource.tryEmit(press)
                                     isSearchCirclePressed = true
                                     latestOnPressStateChanged(true)
-                                    searchHoldProgress = 0f
+                                    holdAnimHolder.resetJob?.cancel()
+                                    holdAnimHolder.resetJob = null
+                                    if (holdVisualProgressAnim.value > 0f) {
+                                        holdAnimHolder.resetJob = scope.launch {
+                                            holdVisualProgressAnim.snapTo(0f)
+                                        }
+                                    }
 
                                     var completed = false
                                     var releasedOrCancelled = false
@@ -689,6 +713,9 @@ fun MorphingActionBar(
                                     val rampJob = scope.launch {
                                         delay(SearchHoldTapGraceMs)
                                         if (releasedOrCancelled) return@launch
+                                        holdAnimHolder.resetJob?.cancel()
+                                        holdAnimHolder.resetJob = null
+                                        holdVisualProgressAnim.snapTo(0f)
                                         val startNanos = withFrameNanos { it }
                                         val durationNanos = SearchHoldRampDurationMs * 1_000_000L
                                         while (isActive && !releasedOrCancelled) {
@@ -697,13 +724,13 @@ fun MorphingActionBar(
                                                     .coerceIn(0f, 1f)
                                             }
                                             if (releasedOrCancelled) break
-                                            searchHoldProgress = progress
+                                            holdVisualProgressAnim.snapTo(progress)
                                             if (progress >= 1f) {
                                                 completed = true
                                                 latestHaptics.onHoldComplete()
                                                 isSearchCirclePressed = false
                                                 latestOnPressStateChanged(false)
-                                                searchHoldProgress = 0f
+                                                holdVisualProgressAnim.snapTo(0f)
                                                 latestOnSearchLongPress()
                                                 break
                                             } else {
@@ -738,7 +765,18 @@ fun MorphingActionBar(
                                         if (!completed) {
                                             isSearchCirclePressed = false
                                             latestOnPressStateChanged(false)
-                                            searchHoldProgress = 0f
+                                            if (holdVisualProgressAnim.value > 0f) {
+                                                holdAnimHolder.resetJob?.cancel()
+                                                holdAnimHolder.resetJob = scope.launch {
+                                                    holdVisualProgressAnim.animateTo(
+                                                        targetValue = 0f,
+                                                        animationSpec = tween(
+                                                            durationMillis = MorphHoldReleaseDurationMs,
+                                                            easing = FastOutSlowInEasing
+                                                        )
+                                                    )
+                                                }
+                                            }
                                             latestHaptics.cancelHold()
                                             if (releasedNormally && !cancelledByDrag) {
                                                 interactionSource.tryEmit(PressInteraction.Release(press))
@@ -759,10 +797,9 @@ fun MorphingActionBar(
                         modifier = actionModifier,
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
+                        DeferredTintedIcon(
                             imageVector = Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = inkColor,
+                            tintFractionProvider = tintFractionProvider,
                             modifier = Modifier
                                 .size(30.dp)
                                 .graphicsLayer {
@@ -778,10 +815,9 @@ fun MorphingActionBar(
                                 }
                         )
 
-                        Icon(
+                        DeferredTintedIcon(
                             imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            tint = inkColor,
+                            tintFractionProvider = tintFractionProvider,
                             modifier = Modifier
                                 .size(30.dp)
                                 .graphicsLayer {
@@ -806,11 +842,10 @@ fun MorphingActionBar(
                                 }
                         )
 
-                        Text(
+                        BasicText(
                             text = "Add Panel",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = inkColor,
+                            style = addPanelTextStyle,
+                            color = inkColorProducer,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Clip,
@@ -859,7 +894,7 @@ fun MorphingActionBar(
                         Icon(
                             imageVector = Icons.Rounded.Search,
                             contentDescription = null,
-                            tint = inkColor,
+                            tint = staticInkColor,
                             modifier = Modifier.size(22.dp)
                         )
 
@@ -878,8 +913,8 @@ fun MorphingActionBar(
                                     } else {
                                         "Search apps..."
                                     },
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = placeholderColor,
+                                    style = typography.bodyLarge,
+                                    color = staticPlaceholderColor,
                                     maxLines = 1,
                                     softWrap = false,
                                     overflow = TextOverflow.Clip
@@ -890,10 +925,8 @@ fun MorphingActionBar(
                                 value = searchQuery,
                                 onValueChange = onSearchQueryChange,
                                 singleLine = true,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = inkColor
-                                ),
-                                cursorBrush = SolidColor(inkColor),
+                                textStyle = searchInputTextStyle,
+                                cursorBrush = SolidColor(staticInkColor),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                 keyboardActions = KeyboardActions(
                                     onSearch = { keyboardController?.hide() }
@@ -915,13 +948,38 @@ fun MorphingActionBar(
                                 } else {
                                     "Close search"
                                 },
-                                tint = inkColor,
+                                tint = staticInkColor,
                                 modifier = Modifier.size(22.dp)
                             )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DeferredTintedIcon(
+    imageVector: ImageVector,
+    tintFractionProvider: () -> Float,
+    modifier: Modifier = Modifier
+) {
+    val painter = rememberVectorPainter(imageVector)
+    Canvas(modifier = modifier) {
+        val tintFraction = tintFractionProvider()
+        val colorFilter = when {
+            tintFraction <= 0.001f -> MorphBarInkColorFilter
+            tintFraction >= 0.999f -> UninstallBarInkColorFilter
+            else -> ColorFilter.tint(
+                lerpColor(MorphBarInkColor, UninstallBarInkColor, tintFraction)
+            )
+        }
+        with(painter) {
+            draw(
+                size = size,
+                colorFilter = colorFilter
+            )
         }
     }
 }

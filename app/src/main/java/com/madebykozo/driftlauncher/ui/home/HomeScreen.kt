@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -79,6 +80,7 @@ import com.madebykozo.driftlauncher.haptics.HapticFeedbackController
 import com.madebykozo.driftlauncher.model.AppInfo
 import com.madebykozo.driftlauncher.model.GRID_SPACING_DP
 import com.madebykozo.driftlauncher.model.GridAppState
+import com.madebykozo.driftlauncher.model.ImmutableListHolder
 import com.madebykozo.driftlauncher.model.NavBarDriftState
 import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
@@ -115,6 +117,88 @@ private class HomeJobHolder {
     var job: Job? = null
 }
 
+/**
+ * Per-package snapshot state slot read strictly inside a single FloatingAppNode's
+ * Modifier.graphicsLayer and shake snapshotFlow. Updating one moving icon never
+ * invalidates sibling icons' graphics layers or recomposes HomeScreen.
+ */
+@Stable
+private class FloatingAppSlot {
+    val xState = mutableFloatStateOf(-1000f)
+    val yState = mutableFloatStateOf(-1000f)
+    val visibleState = mutableStateOf(false)
+    val shakeTriggerState = mutableLongStateOf(0L)
+    var lastX: Float = -1000f
+    var lastY: Float = -1000f
+    var isMoving: Boolean = false
+    var isHeld: Boolean = false
+}
+
+@Stable
+private class HomePhysicsStateHolder {
+    private val slots = HashMap<String, FloatingAppSlot>(MAX_FLOATING_APPS * 2)
+
+    fun slotFor(packageName: String): FloatingAppSlot {
+        return slots.getOrPut(packageName) { FloatingAppSlot() }
+    }
+
+    /**
+     * Applies engine states in place with zero per-frame Map allocations.
+     * Returns true when an icon settles at rest (moving -> stationary) or the
+     * active set changes, signaling that resting coordinates should be reported.
+     */
+    fun applyStates(states: List<GridAppState>): Boolean {
+        var settledOrStructureChanged = false
+        for (i in states.indices) {
+            val state = states[i]
+            val slot = slots.getOrPut(state.packageName) {
+                settledOrStructureChanged = true
+                FloatingAppSlot()
+            }
+            if (!slot.visibleState.value) {
+                slot.visibleState.value = true
+                settledOrStructureChanged = true
+            }
+            if (slot.xState.floatValue != state.currentX) {
+                slot.xState.floatValue = state.currentX
+            }
+            if (slot.yState.floatValue != state.currentY) {
+                slot.yState.floatValue = state.currentY
+            }
+            if (slot.shakeTriggerState.longValue != state.shakeTrigger) {
+                slot.shakeTriggerState.longValue = state.shakeTrigger
+            }
+            if (slot.isMoving && !state.isMoving) {
+                settledOrStructureChanged = true
+            }
+            slot.lastX = state.currentX
+            slot.lastY = state.currentY
+            slot.isMoving = state.isMoving
+            slot.isHeld = state.isHeld
+        }
+
+        if (slots.size > states.size) {
+            val iter = slots.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                var present = false
+                for (i in states.indices) {
+                    if (states[i].packageName == entry.key) {
+                        present = true
+                        break
+                    }
+                }
+                if (!present) {
+                    entry.value.visibleState.value = false
+                    iter.remove()
+                    settledOrStructureChanged = true
+                }
+            }
+        }
+        return settledOrStructureChanged
+    }
+}
+
 @Composable
 fun HomeScreen(
     physicsEngine: FloatingPhysicsEngine,
@@ -143,12 +227,16 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
 
     val visibleHomeApps = remember(homeApps) { homeApps.take(MAX_FLOATING_APPS) }
-    val visibleEssentialApps = remember(essentialApps) { essentialApps.take(MAX_ESSENTIAL_APPS) }
+    val visibleEssentialAppsHolder = remember(essentialApps) {
+        ImmutableListHolder(essentialApps.take(MAX_ESSENTIAL_APPS))
+    }
     val appPackages = remember(visibleHomeApps) { visibleHomeApps.map { it.packageName } }
 
-    // Never read statesByPackageState.value in composition; read strictly in graphicsLayer/pointer handlers.
-    val statesByPackageState = remember(physicsEngine) {
-        mutableStateOf(physicsEngine.currentStates().associateBy { it.packageName })
+    // Per-package snapshot state slots: never read in composition; read strictly in each node's graphicsLayer.
+    val physicsStateHolder = remember(physicsEngine) {
+        HomePhysicsStateHolder().apply {
+            applyStates(physicsEngine.currentStates())
+        }
     }
     val positionTracker = remember { HomePositionTracker() }
     val evadePulseHolder = remember { HomeJobHolder() }
@@ -169,16 +257,21 @@ fun HomeScreen(
     val latestOnNavBarPressChanged by rememberUpdatedState(onNavBarPressChanged)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
     val latestOnHomeAppPositionsChanged by rememberUpdatedState(onHomeAppPositionsChanged)
+    val latestOnLaunchFloatingApp by rememberUpdatedState(onLaunchFloatingApp)
     val latestOnOpenSettings by rememberUpdatedState(onOpenSettings)
 
-    fun showHint(message: String) {
-        hintMessage = message
-        hintTriggerId = System.nanoTime()
+    val showHint = remember {
+        { message: String ->
+            hintMessage = message
+            hintTriggerId = System.nanoTime()
+        }
     }
 
-    fun revealAppTitle(packageName: String) {
-        revealedTitlePackage = packageName
-        revealedTitleGeneration++
+    val revealAppTitle = remember {
+        { packageName: String ->
+            revealedTitlePackage = packageName
+            revealedTitleGeneration++
+        }
     }
 
     LaunchedEffect(hintTriggerId) {
@@ -204,41 +297,55 @@ fun HomeScreen(
         }
     }
 
-    fun reportPositionsIfChanged(states: Map<String, GridAppState>, iconHalfPx: Float) {
-        val next = LinkedHashMap<String, Offset>(states.size)
-        for ((pkg, state) in states) {
-            next[pkg] = Offset(
-                x = state.currentX + iconHalfPx,
-                y = state.currentY + iconHalfPx
-            )
-        }
-        val prevMap = positionTracker.lastReported
-        val changed = next.size != prevMap.size ||
-            next.any { (pkg, offset) ->
-                val prev = prevMap[pkg]
-                prev == null ||
-                    abs(prev.x - offset.x) > POSITION_REPORT_EPSILON_PX ||
-                    abs(prev.y - offset.y) > POSITION_REPORT_EPSILON_PX
+    val reportPositionsIfChanged = remember(positionTracker) {
+        { states: List<GridAppState>, iconHalfPx: Float ->
+            val prevMap = positionTracker.lastReported
+            var changed = states.size != prevMap.size
+            if (!changed) {
+                for (i in states.indices) {
+                    val state = states[i]
+                    val prev = prevMap[state.packageName]
+                    if (prev == null ||
+                        abs(prev.x - (state.currentX + iconHalfPx)) > POSITION_REPORT_EPSILON_PX ||
+                        abs(prev.y - (state.currentY + iconHalfPx)) > POSITION_REPORT_EPSILON_PX
+                    ) {
+                        changed = true
+                        break
+                    }
+                }
             }
-        if (changed) {
-            positionTracker.lastReported = next
-            latestOnHomeAppPositionsChanged(next)
+            if (changed) {
+                val next = LinkedHashMap<String, Offset>(states.size)
+                for (i in states.indices) {
+                    val state = states[i]
+                    next[state.packageName] = Offset(
+                        x = state.currentX + iconHalfPx,
+                        y = state.currentY + iconHalfPx
+                    )
+                }
+                positionTracker.lastReported = next
+                latestOnHomeAppPositionsChanged(next)
+            }
         }
     }
 
-    fun updateTouchWarp(position: Offset?, intensity: Float) {
-        evadePulseHolder.job?.cancel()
-        evadePulseHolder.job = null
-        latestOnTouchWarpChanged(position, intensity)
+    val updateTouchWarp = remember(evadePulseHolder) {
+        { position: Offset?, intensity: Float ->
+            evadePulseHolder.job?.cancel()
+            evadePulseHolder.job = null
+            latestOnTouchWarpChanged(position, intensity)
+        }
     }
 
-    fun pulseEvadeWarp(position: Offset) {
-        evadePulseHolder.job?.cancel()
-        evadePulseHolder.job = scope.launch {
-            latestOnTouchWarpChanged(position, 0.35f)
-            delay(EVADE_WARP_PULSE_MS)
-            latestOnTouchWarpChanged(null, 0f)
-            evadePulseHolder.job = null
+    val pulseEvadeWarp = remember(evadePulseHolder, scope) {
+        { position: Offset ->
+            evadePulseHolder.job?.cancel()
+            evadePulseHolder.job = scope.launch {
+                latestOnTouchWarpChanged(position, 0.35f)
+                delay(EVADE_WARP_PULSE_MS)
+                latestOnTouchWarpChanged(null, 0f)
+                evadePulseHolder.job = null
+            }
         }
     }
 
@@ -272,7 +379,7 @@ fun HomeScreen(
         val paddingPx = with(density) { 16.dp.toPx() }
         val ringPaddingPx = with(density) { ((FLOATING_ITEM_WIDTH - FLOATING_ICON_SIZE) / 2).toPx() }
 
-        val pillWidthDp = (visibleEssentialApps.size.coerceAtLeast(1) * 60 + 28).dp
+        val pillWidthDp = (visibleEssentialAppsHolder.items.size.coerceAtLeast(1) * 60 + 28).dp
         val pillWidthPx = with(density) { pillWidthDp.toPx() }
         val searchWidthPx = with(density) { SEARCH_CIRCLE_WIDTH.toPx() }
         val fallbackEndPaddingPx = with(density) { 16.dp.toPx() }
@@ -304,25 +411,83 @@ fun HomeScreen(
         }
         val latestBounds by rememberUpdatedState(bounds)
 
+        val handlePointerTouch = remember(physicsEngine, physicsStateHolder) {
+            { packageName: String, pointerX: Float, pointerY: Float ->
+                val usageMs = latestUsageMap[packageName] ?: 0L
+                val evaded = physicsEngine.onPointerTouch(
+                    packageName = packageName,
+                    pointerX = pointerX,
+                    pointerY = pointerY,
+                    bounds = latestBounds,
+                    aggressiveness = latestAggressiveness,
+                    usageMillis = usageMs
+                )
+                if (evaded) {
+                    val updated = physicsEngine.step(
+                        deltaMs = 0L,
+                        bounds = latestBounds,
+                        aggressiveness = latestAggressiveness,
+                        usageMillisByPackage = latestUsageMap,
+                        isPaused = false
+                    )
+                    physicsStateHolder.applyStates(updated)
+                }
+                evaded
+            }
+        }
+
+        val handleSetHeld = remember(physicsEngine, physicsStateHolder, reportPositionsIfChanged) {
+            { packageName: String, held: Boolean ->
+                val updated = physicsEngine.setHeld(
+                    packageName = packageName,
+                    held = held
+                )
+                physicsStateHolder.applyStates(updated)
+                reportPositionsIfChanged(updated, latestBounds.iconSizePx * 0.5f)
+            }
+        }
+
+        val handleEvaded = remember(pulseEvadeWarp, showHint) {
+            { app: AppInfo, pointerGlobalOffset: Offset ->
+                pulseEvadeWarp(pointerGlobalOffset)
+                showHint("${app.label} drifted away")
+            }
+        }
+
+        val handleTapBlocked = remember(revealAppTitle, showHint) {
+            { app: AppInfo ->
+                revealAppTitle(app.packageName)
+                showHint("Hold to open ${app.label}")
+            }
+        }
+
+        val handleHoldLaunch = remember {
+            { app: AppInfo ->
+                revealedTitlePackage = null
+                latestOnLaunchFloatingApp(app)
+            }
+        }
+
         LaunchedEffect(physicsEngine, appPackages, bounds) {
             if (bounds.widthPx > 0f && bounds.heightPx > 0f) {
                 val synced = physicsEngine.syncApps(
                     packageNames = appPackages,
                     bounds = bounds
                 )
-                val nextMap = synced.associateBy { it.packageName }
-                statesByPackageState.value = nextMap
-                reportPositionsIfChanged(nextMap, bounds.iconSizePx * 0.5f)
+                physicsStateHolder.applyStates(synced)
+                reportPositionsIfChanged(synced, bounds.iconSizePx * 0.5f)
             }
         }
 
         // Strict pause freeze: do not advance simulation timers while paused; sync exact frozen states cleanly.
+        // During active glides, report Home positions only on hop settlement or pause (never per frame)
+        // so gliding icons cause zero LauncherRoot or HomeScreen recompositions at 90+ FPS.
         LaunchedEffect(physicsEngine, appPackages.isNotEmpty(), isPhysicsPaused) {
             if (isPhysicsPaused || appPackages.isEmpty()) {
-                val frozenMap = physicsEngine.currentStates().associateBy { it.packageName }
-                statesByPackageState.value = frozenMap
-                if (latestBounds.iconSizePx > 0f && frozenMap.isNotEmpty()) {
-                    reportPositionsIfChanged(frozenMap, latestBounds.iconSizePx * 0.5f)
+                val frozen = physicsEngine.currentStates()
+                physicsStateHolder.applyStates(frozen)
+                if (latestBounds.iconSizePx > 0f && frozen.isNotEmpty()) {
+                    reportPositionsIfChanged(frozen, latestBounds.iconSizePx * 0.5f)
                 }
                 return@LaunchedEffect
             }
@@ -345,9 +510,10 @@ fun HomeScreen(
                             usageMillisByPackage = latestUsageMap,
                             isPaused = false
                         )
-                        val nextMap = stepped.associateBy { it.packageName }
-                        statesByPackageState.value = nextMap
-                        reportPositionsIfChanged(nextMap, currentBounds.iconSizePx * 0.5f)
+                        val settledOrChanged = physicsStateHolder.applyStates(stepped)
+                        if (settledOrChanged) {
+                            reportPositionsIfChanged(stepped, currentBounds.iconSizePx * 0.5f)
+                        }
                     }
                 }
             }
@@ -395,8 +561,8 @@ fun HomeScreen(
             } else {
                 visibleHomeApps.forEachIndexed { index, app ->
                     key(app.packageName) {
-                        val stateProvider = remember(app.packageName, statesByPackageState) {
-                            { statesByPackageState.value[app.packageName] }
+                        val slot = remember(app.packageName, physicsStateHolder) {
+                            physicsStateHolder.slotFor(app.packageName)
                         }
                         FloatingAppNode(
                             app = app,
@@ -407,54 +573,14 @@ fun HomeScreen(
                             haptics = haptics,
                             iconSizePx = iconSizePx,
                             ringPaddingPx = ringPaddingPx,
-                            stateProvider = stateProvider,
+                            slot = slot,
                             sharedRotationDegreesProvider = sharedRotationDegreesProvider,
-                            onPointerTouch = { pointerX, pointerY ->
-                                val usageMs = latestUsageMap[app.packageName] ?: 0L
-                                val evaded = physicsEngine.onPointerTouch(
-                                    packageName = app.packageName,
-                                    pointerX = pointerX,
-                                    pointerY = pointerY,
-                                    bounds = latestBounds,
-                                    aggressiveness = latestAggressiveness,
-                                    usageMillis = usageMs
-                                )
-                                if (evaded) {
-                                    val updated = physicsEngine.step(
-                                        deltaMs = 0L,
-                                        bounds = latestBounds,
-                                        aggressiveness = latestAggressiveness,
-                                        usageMillisByPackage = latestUsageMap,
-                                        isPaused = false
-                                    )
-                                    val nextMap = updated.associateBy { it.packageName }
-                                    statesByPackageState.value = nextMap
-                                    reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
-                                }
-                                evaded
-                            },
-                            onSetHeld = { held ->
-                                val updated = physicsEngine.setHeld(
-                                    packageName = app.packageName,
-                                    held = held
-                                )
-                                val nextMap = updated.associateBy { it.packageName }
-                                statesByPackageState.value = nextMap
-                                reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
-                            },
-                            onTouchWarpChanged = ::updateTouchWarp,
-                            onEvaded = { pointerGlobalOffset ->
-                                pulseEvadeWarp(pointerGlobalOffset)
-                                showHint("${app.label} drifted away")
-                            },
-                            onTapBlocked = {
-                                revealAppTitle(app.packageName)
-                                showHint("Hold to open ${app.label}")
-                            },
-                            onHoldLaunch = {
-                                revealedTitlePackage = null
-                                onLaunchFloatingApp(app)
-                            }
+                            onPointerTouch = handlePointerTouch,
+                            onSetHeld = handleSetHeld,
+                            onTouchWarpChanged = updateTouchWarp,
+                            onEvaded = handleEvaded,
+                            onTapBlocked = handleTapBlocked,
+                            onHoldLaunch = handleHoldLaunch
                         )
                     }
                 }
@@ -499,9 +625,9 @@ fun HomeScreen(
         }
 
         // Drifting M3 Expressive pill nav bar for up to 3 essential direct-launch apps
-        if (visibleEssentialApps.isNotEmpty()) {
+        if (visibleEssentialAppsHolder.items.isNotEmpty()) {
             EssentialPillNavBar(
-                essentialApps = visibleEssentialApps,
+                essentialApps = visibleEssentialAppsHolder,
                 pillWidthDp = pillWidthDp,
                 monochromeIcons = monochromeIcons,
                 getAppIcon = getAppIcon,
@@ -535,14 +661,14 @@ private fun FloatingAppNode(
     haptics: HapticFeedbackController,
     iconSizePx: Float,
     ringPaddingPx: Float,
-    stateProvider: () -> GridAppState?,
+    slot: FloatingAppSlot,
     sharedRotationDegreesProvider: () -> Float,
-    onPointerTouch: (Float, Float) -> Boolean,
-    onSetHeld: (Boolean) -> Unit,
+    onPointerTouch: (String, Float, Float) -> Boolean,
+    onSetHeld: (String, Boolean) -> Unit,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
-    onEvaded: (Offset) -> Unit,
-    onTapBlocked: () -> Unit,
-    onHoldLaunch: () -> Unit
+    onEvaded: (AppInfo, Offset) -> Unit,
+    onTapBlocked: (AppInfo) -> Unit,
+    onHoldLaunch: (AppInfo) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -580,7 +706,8 @@ private fun FloatingAppNode(
         }
     }
 
-    val latestStateProvider by rememberUpdatedState(stateProvider)
+    val latestApp by rememberUpdatedState(app)
+    val latestIsHeld by rememberUpdatedState(isHeld)
     val latestHaptics by rememberUpdatedState(haptics)
     val latestOnPointerTouch by rememberUpdatedState(onPointerTouch)
     val latestOnSetHeld by rememberUpdatedState(onSetHeld)
@@ -608,13 +735,14 @@ private fun FloatingAppNode(
         }
     }
 
-    // Observe shakeTrigger off-composition via snapshotFlow so floating glide frames never recompose FloatingAppNode.
-    LaunchedEffect(app.packageName) {
-        var lastObservedShakeTrigger = 0L
-        snapshotFlow { latestStateProvider()?.shakeTrigger ?: 0L }
+    // Observe only this package's shakeTrigger off-composition via snapshotFlow so floating glide frames
+    // never wake this collector or recompose FloatingAppNode.
+    LaunchedEffect(app.packageName, slot) {
+        var lastObservedShakeTrigger = slot.shakeTriggerState.longValue
+        snapshotFlow { slot.shakeTriggerState.longValue }
             .distinctUntilChanged()
             .collect { currentShakeTrigger ->
-                if (currentShakeTrigger > lastObservedShakeTrigger && lastObservedShakeTrigger > 0L) {
+                if (currentShakeTrigger > lastObservedShakeTrigger && !latestIsHeld) {
                     triggerShake()
                 }
                 lastObservedShakeTrigger = currentShakeTrigger
@@ -627,7 +755,7 @@ private fun FloatingAppNode(
                 isHeld = false
                 holdProgressState.floatValue = 0f
                 latestHaptics.cancelHold()
-                latestOnSetHeld(false)
+                latestOnSetHeld(app.packageName, false)
                 latestOnTouchWarpChanged(null, 0f)
             }
         }
@@ -639,25 +767,25 @@ private fun FloatingAppNode(
             .zIndex(if (isHeld) 10f else 0f)
             .width(FLOATING_ITEM_WIDTH)
             .graphicsLayer {
-                val state = stateProvider()
-                val baseX = state?.currentX ?: -1000f
-                val baseY = state?.currentY ?: -1000f
+                val visible = slot.visibleState.value
+                val baseX = slot.xState.floatValue
+                val baseY = slot.yState.floatValue
                 translationX = baseX - ringPaddingPx + shakeOffsetPx.value
                 translationY = baseY - ringPaddingPx
-                alpha = if (state == null) 0f else 1f
+                alpha = if (visible) 1f else 0f
             }
     ) {
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(FLOATING_ITEM_WIDTH)
-                .pointerInput(app.packageName) {
+                .pointerInput(app.packageName, slot) {
                     val maxDragPx = viewConfiguration.touchSlop * 2f
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        val downState = latestStateProvider() ?: return@awaitEachGesture
-                        val baseX = downState.currentX
-                        val baseY = downState.currentY
+                        if (!slot.visibleState.value) return@awaitEachGesture
+                        val baseX = slot.lastX
+                        val baseY = slot.lastY
                         val pointerGlobalX = baseX - ringPaddingPx + down.position.x
                         val pointerGlobalY = baseY - ringPaddingPx + down.position.y
                         val pointerGlobalOffset = Offset(pointerGlobalX, pointerGlobalY)
@@ -666,11 +794,11 @@ private fun FloatingAppNode(
                             y = baseY + iconSizePx / 2f
                         )
 
-                        val evaded = latestOnPointerTouch(pointerGlobalX, pointerGlobalY)
+                        val evaded = latestOnPointerTouch(app.packageName, pointerGlobalX, pointerGlobalY)
                         if (evaded) {
                             latestHaptics.cancelHold()
                             down.consume()
-                            latestOnEvaded(pointerGlobalOffset)
+                            latestOnEvaded(latestApp, pointerGlobalOffset)
                             while (true) {
                                 val event = awaitPointerEvent()
                                 if (event.changes.none { it.pressed }) break
@@ -679,7 +807,7 @@ private fun FloatingAppNode(
                         }
 
                         // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
-                        latestOnSetHeld(true)
+                        latestOnSetHeld(app.packageName, true)
                         isHeld = true
                         holdProgressState.floatValue = 0f
                         latestOnTouchWarpChanged(iconCenterOffset, 0.35f)
@@ -708,8 +836,8 @@ private fun FloatingAppNode(
                                     latestOnTouchWarpChanged(null, 0f)
                                     isHeld = false
                                     holdProgressState.floatValue = 0f
-                                    latestOnSetHeld(false)
-                                    latestOnHoldLaunch()
+                                    latestOnSetHeld(app.packageName, false)
+                                    latestOnHoldLaunch(latestApp)
                                     break
                                 } else {
                                     latestHaptics.onHoldProgress(progress)
@@ -738,11 +866,11 @@ private fun FloatingAppNode(
                                 holdProgressState.floatValue = 0f
                                 latestHaptics.cancelHold()
                                 latestOnTouchWarpChanged(null, 0f)
-                                latestOnSetHeld(false)
+                                latestOnSetHeld(app.packageName, false)
                                 if (!cancelledByDrag) {
                                     latestHaptics.tapWithCooldown()
                                     triggerShake()
-                                    latestOnTapBlocked()
+                                    latestOnTapBlocked(latestApp)
                                 }
                             }
                         }
@@ -795,12 +923,13 @@ private fun BoxScope.FloatingRotatingShapeContent(
     holdProgressProvider: () -> Float,
     sharedRotationDegreesProvider: () -> Float
 ) {
-    val rotationDegreesProvider = remember(packageName, sharedRotationDegreesProvider) {
+    val packagePhaseOffset = remember(packageName) {
+        Math.floorMod(packageName.hashCode(), 360).toFloat()
+    }
+    val rotationDegreesProvider = remember(packagePhaseOffset, sharedRotationDegreesProvider) {
         {
-            computeSharedPackageRotationDegrees(
-                packageName = packageName,
-                sharedRotationDegrees = sharedRotationDegreesProvider()
-            )
+            val raw = (sharedRotationDegreesProvider() + packagePhaseOffset) % 360f
+            if (raw < 0f) raw + 360f else raw
         }
     }
     ExpressiveAppIcon(
@@ -821,18 +950,9 @@ private fun BoxScope.FloatingRotatingShapeContent(
     )
 }
 
-private fun computeSharedPackageRotationDegrees(
-    packageName: String,
-    sharedRotationDegrees: Float
-): Float {
-    val packagePhaseOffset = Math.floorMod(packageName.hashCode(), 360).toFloat()
-    val raw = (sharedRotationDegrees + packagePhaseOffset) % 360f
-    return if (raw < 0f) raw + 360f else raw
-}
-
 @Composable
 private fun EssentialPillNavBar(
-    essentialApps: List<AppInfo>,
+    essentialApps: ImmutableListHolder<AppInfo>,
     pillWidthDp: Dp,
     monochromeIcons: Boolean,
     getAppIcon: (String) -> ImageBitmap?,
@@ -877,43 +997,59 @@ private fun EssentialPillNavBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
         ) {
-            essentialApps.forEach { app ->
-                val appIcon = getAppIcon(app.packageName)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(ESSENTIAL_TOUCH_TARGET_SIZE)
-                        .clip(CircleShape)
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = "Open ${app.label}"
-                        ) {
-                            onLaunchEssentialApp(app)
-                        }
-                        .semantics {
-                            contentDescription = app.label
-                        }
-                ) {
-                    if (appIcon != null) {
-                        Image(
-                            bitmap = appIcon,
-                            contentDescription = app.label,
-                            contentScale = ContentScale.Fit,
-                            colorFilter = if (monochromeIcons) MonochromeColorFilter else null,
-                            modifier = Modifier.size(ESSENTIAL_ICON_SIZE)
-                        )
-                    } else {
-                        val monogram = app.label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-                        Text(
-                            text = monogram,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1
-                        )
-                    }
+            essentialApps.items.forEach { app ->
+                key(app.packageName) {
+                    EssentialAppButton(
+                        app = app,
+                        appIcon = getAppIcon(app.packageName),
+                        monochromeIcons = monochromeIcons,
+                        onLaunchEssentialApp = onLaunchEssentialApp
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun EssentialAppButton(
+    app: AppInfo,
+    appIcon: ImageBitmap?,
+    monochromeIcons: Boolean,
+    onLaunchEssentialApp: (AppInfo) -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(ESSENTIAL_TOUCH_TARGET_SIZE)
+            .clip(CircleShape)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Open ${app.label}"
+            ) {
+                onLaunchEssentialApp(app)
+            }
+            .semantics {
+                contentDescription = app.label
+            }
+    ) {
+        if (appIcon != null) {
+            Image(
+                bitmap = appIcon,
+                contentDescription = app.label,
+                contentScale = ContentScale.Fit,
+                colorFilter = if (monochromeIcons) MonochromeColorFilter else null,
+                modifier = Modifier.size(ESSENTIAL_ICON_SIZE)
+            )
+        } else {
+            val monogram = app.label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+            Text(
+                text = monogram,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
         }
     }
 }

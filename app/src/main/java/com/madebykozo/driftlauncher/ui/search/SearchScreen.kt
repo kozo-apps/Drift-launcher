@@ -1,7 +1,6 @@
 package com.madebykozo.driftlauncher.ui.search
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -49,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -126,10 +126,17 @@ private const val HOLD_TOGGLE_MS = 580L
 private const val TAP_MAX_DURATION_MS = 240L
 private const val HOLD_EXPAND_SCALE = 1.18f
 
+@Immutable
 private data class SearchDisplayEntry(
     val app: AppInfo,
     val shapeIndex: Int,
     val isPinnedToHome: Boolean
+)
+
+@Immutable
+private data class SearchDisplayRow(
+    val key: String,
+    val entries: List<SearchDisplayEntry>
 )
 
 @Composable
@@ -162,28 +169,36 @@ fun SearchScreen(
     val maxRadiusPx = with(density) { SearchWavyMotion.MAX_RADIUS_DP.dp.toPx() }
     val latestHaptics by rememberUpdatedState(haptics)
     val latestIsAppUninstallable by rememberUpdatedState(isAppUninstallable)
+    val latestOnAppTap by rememberUpdatedState(onAppTap)
+    val latestOnUninstallApp by rememberUpdatedState(onUninstallApp)
+    val latestOnToggleHomeApp by rememberUpdatedState(onToggleHomeApp)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
     val latestOnSearchCloseAnimationFinished by rememberUpdatedState(onSearchCloseAnimationFinished)
 
     val isUninstallMode = searchMode == SearchMode.UNINSTALL
     val scrimColor = MaterialTheme.colorScheme.background
     val isDarkSurface = scrimColor.luminance() < 0.5f
-    val iconContainerColor by animateColorAsState(
-        targetValue = if (isUninstallMode) {
-            if (isDarkSurface) UNINSTALL_CONTAINER_DARK else UNINSTALL_CONTAINER_LIGHT
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "search_icon_container_color"
-    )
+    // Use discrete container colors (never per-frame color interpolation) so ExpressiveIconShapes'
+    // bounded hardware silhouette bitmap cache hits 100% with zero intermediate rasterization churn.
+    val iconContainerColor = if (isUninstallMode) {
+        if (isDarkSurface) UNINSTALL_CONTAINER_DARK else UNINSTALL_CONTAINER_LIGHT
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
 
-    // Snapshot frozen pre-open Home coordinates on mount; fall back to latestHomeAppPositions for newly pinned apps.
-    val capturedHomePositions = remember { homeAppPositions.toMap() }
+    // Snapshot frozen pre-open Home coordinates on mount and absorb exact pause-freeze positions
+    // reported by HomeScreen at open start (<5% glide); never read in composition.
+    val capturedHomePositionsState = remember { mutableStateOf(homeAppPositions) }
     val latestHomeAppPositions by rememberUpdatedState(homeAppPositions)
     val transitionProgress = remember { Animatable(0f) }
     val transitionProgressProvider = remember(transitionProgress) { { transitionProgress.value } }
     var isOpenSettled by remember { mutableStateOf(false) }
+
+    LaunchedEffect(homeAppPositions, isSearchOpen) {
+        if (isSearchOpen && transitionProgress.value < 0.05f && homeAppPositions.isNotEmpty()) {
+            capturedHomePositionsState.value = homeAppPositions
+        }
+    }
 
     // Never read wavyActivationState.value in composition; read strictly in SearchAppItem graphicsLayer.
     val wavyActivationState = animateFloatAsState(
@@ -287,7 +302,12 @@ fun SearchScreen(
     }
 
     val displayedRows = remember(displayedEntries) {
-        displayedEntries.chunked(CLUSTER_COLUMNS)
+        displayedEntries.chunked(CLUSTER_COLUMNS).map { rowEntries ->
+            SearchDisplayRow(
+                key = rowEntries.joinToString("|") { it.app.packageName },
+                entries = rowEntries
+            )
+        }
     }
 
     val listState = rememberLazyListState()
@@ -298,14 +318,25 @@ fun SearchScreen(
     }
 
     // Continuous local clock used strictly for SearchWavyMotion (never read in composition, never for outer shape rotation).
+    // Pauses cleanly during the open glide before wavy activates so zero extra frame callbacks run while idle.
     val timeSecondsState = remember { mutableFloatStateOf(0f) }
     val timeSecondsProvider = remember(timeSecondsState) { { timeSecondsState.floatValue } }
-    LaunchedEffect(Unit) {
-        var startNanos = 0L
+    val isWavyClockActive by remember(isSearchOpen, isSearchRiseSettled) {
+        derivedStateOf {
+            (isSearchOpen && isSearchRiseSettled) || wavyActivationState.value > 0.001f
+        }
+    }
+    LaunchedEffect(isWavyClockActive) {
+        if (!isWavyClockActive) return@LaunchedEffect
+        var lastFrameNanos = 0L
         while (isActive) {
             withFrameNanos { frameNanos ->
-                if (startNanos == 0L) startNanos = frameNanos
-                timeSecondsState.floatValue = (frameNanos - startNanos) / 1_000_000_000f
+                if (lastFrameNanos != 0L) {
+                    val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
+                        .coerceIn(0f, 0.1f)
+                    timeSecondsState.floatValue += dtSeconds
+                }
+                lastFrameNanos = frameNanos
             }
         }
     }
@@ -313,9 +344,44 @@ fun SearchScreen(
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
     var feedbackTriggerId by remember { mutableLongStateOf(0L) }
 
-    fun showFeedback(message: String) {
-        feedbackMessage = message
-        feedbackTriggerId = System.nanoTime()
+    val showFeedback = remember {
+        { message: String ->
+            feedbackMessage = message
+            feedbackTriggerId = System.nanoTime()
+        }
+    }
+
+    val handleAppTap = remember(isUninstallMode) {
+        { app: AppInfo ->
+            if (isUninstallMode) {
+                latestOnUninstallApp(app)
+            } else {
+                latestOnAppTap(app)
+            }
+        }
+    }
+
+    val handleHoldToggleComplete = remember(isUninstallMode, showFeedback) {
+        { app: AppInfo ->
+            if (!isUninstallMode) {
+                when (latestOnToggleHomeApp(app)) {
+                    HomePinResult.ADDED -> showFeedback("Added ${app.label}")
+                    HomePinResult.REMOVED -> showFeedback("Removed ${app.label}")
+                    HomePinResult.FULL -> showFeedback("Main screen full ($MAX_HOME_APPS max)")
+                }
+            }
+        }
+    }
+
+    val resolveHomeCenter = remember(capturedHomePositionsState) {
+        { packageName: String, isPinnedToHome: Boolean ->
+            if (isPinnedToHome) {
+                capturedHomePositionsState.value[packageName]
+                    ?: latestHomeAppPositions[packageName]
+            } else {
+                null
+            }
+        }
     }
 
     LaunchedEffect(feedbackTriggerId) {
@@ -598,79 +664,30 @@ fun SearchScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            displayedRows.forEach { rowEntries ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(
-                                        space = 10.dp,
-                                        alignment = Alignment.CenterHorizontally
-                                    ),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    rowEntries.forEach { entry ->
-                                        key(entry.app.packageName) {
-                                            val homeCenterProvider = remember(
-                                                entry.app.packageName,
-                                                entry.isPinnedToHome,
-                                                capturedHomePositions
-                                            ) {
-                                                {
-                                                    if (entry.isPinnedToHome) {
-                                                        capturedHomePositions[entry.app.packageName]
-                                                            ?: latestHomeAppPositions[entry.app.packageName]
-                                                    } else {
-                                                        null
-                                                    }
-                                                }
-                                            }
-                                            SearchAppItem(
-                                                app = entry.app,
-                                                shapeIndex = entry.shapeIndex,
-                                                isPinnedToHome = entry.isPinnedToHome,
-                                                showPinnedDot = false,
-                                                isSearchOpen = isSearchOpen,
-                                                searchMode = searchMode,
-                                                containerColor = iconContainerColor,
-                                                monochromeIcons = monochromeIcons,
-                                                sharedRotationDegreesProvider = sharedRotationDegreesProvider,
-                                                haptics = haptics,
-                                                icon = getAppIcon(entry.app.packageName),
-                                                itemWidth = itemWidth,
-                                                shapeSize = shapeSize,
-                                                iconBoxSize = iconBoxSize,
-                                                maxRadiusPx = maxRadiusPx,
-                                                homeCenterProvider = homeCenterProvider,
-                                                transitionProgressProvider = transitionProgressProvider,
-                                                wavyActivationProvider = wavyActivationProvider,
-                                                timeSecondsProvider = timeSecondsProvider,
-                                                onTouchWarpChanged = latestOnTouchWarpChanged,
-                                                onTap = {
-                                                    if (isUninstallMode) {
-                                                        onUninstallApp(entry.app)
-                                                    } else {
-                                                        onAppTap(entry.app)
-                                                    }
-                                                },
-                                                onHoldToggleComplete = {
-                                                    if (!isUninstallMode) {
-                                                        when (onToggleHomeApp(entry.app)) {
-                                                            HomePinResult.ADDED -> {
-                                                                showFeedback("Added ${entry.app.label}")
-                                                            }
-
-                                                            HomePinResult.REMOVED -> {
-                                                                showFeedback("Removed ${entry.app.label}")
-                                                            }
-
-                                                            HomePinResult.FULL -> {
-                                                                showFeedback("Main screen full ($MAX_HOME_APPS max)")
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            )
-                                        }
-                                    }
+                            displayedRows.forEach { row ->
+                                key(row.key) {
+                                    SearchResultsRow(
+                                        row = row,
+                                        showPinnedDotForPinned = false,
+                                        isSearchOpen = isSearchOpen,
+                                        searchMode = searchMode,
+                                        containerColor = iconContainerColor,
+                                        monochromeIcons = monochromeIcons,
+                                        sharedRotationDegreesProvider = sharedRotationDegreesProvider,
+                                        haptics = haptics,
+                                        getAppIcon = getAppIcon,
+                                        itemWidth = itemWidth,
+                                        shapeSize = shapeSize,
+                                        iconBoxSize = iconBoxSize,
+                                        maxRadiusPx = maxRadiusPx,
+                                        resolveHomeCenter = resolveHomeCenter,
+                                        transitionProgressProvider = transitionProgressProvider,
+                                        wavyActivationProvider = wavyActivationProvider,
+                                        timeSecondsProvider = timeSecondsProvider,
+                                        onTouchWarpChanged = latestOnTouchWarpChanged,
+                                        onTap = handleAppTap,
+                                        onHoldToggleComplete = handleHoldToggleComplete
+                                    )
                                 }
                             }
                         }
@@ -709,84 +726,95 @@ fun SearchScreen(
                     ) {
                         itemsIndexed(
                             items = displayedRows,
-                            key = { _, row -> row.joinToString("|") { it.app.packageName } }
-                        ) { _, rowEntries ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(
-                                    space = 10.dp,
-                                    alignment = Alignment.CenterHorizontally
-                                ),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                rowEntries.forEach { entry ->
-                                    key(entry.app.packageName) {
-                                        val homeCenterProvider = remember(
-                                            entry.app.packageName,
-                                            entry.isPinnedToHome,
-                                            capturedHomePositions
-                                        ) {
-                                            {
-                                                if (entry.isPinnedToHome) {
-                                                    capturedHomePositions[entry.app.packageName]
-                                                        ?: latestHomeAppPositions[entry.app.packageName]
-                                                } else {
-                                                    null
-                                                }
-                                            }
-                                        }
-                                        SearchAppItem(
-                                            app = entry.app,
-                                            shapeIndex = entry.shapeIndex,
-                                            isPinnedToHome = entry.isPinnedToHome,
-                                            showPinnedDot = !isUninstallMode && entry.isPinnedToHome,
-                                            isSearchOpen = isSearchOpen,
-                                            searchMode = searchMode,
-                                            containerColor = iconContainerColor,
-                                            monochromeIcons = monochromeIcons,
-                                            sharedRotationDegreesProvider = sharedRotationDegreesProvider,
-                                            haptics = haptics,
-                                            icon = getAppIcon(entry.app.packageName),
-                                            itemWidth = itemWidth,
-                                            shapeSize = shapeSize,
-                                            iconBoxSize = iconBoxSize,
-                                            maxRadiusPx = maxRadiusPx,
-                                            homeCenterProvider = homeCenterProvider,
-                                            transitionProgressProvider = transitionProgressProvider,
-                                            wavyActivationProvider = wavyActivationProvider,
-                                            timeSecondsProvider = timeSecondsProvider,
-                                            onTouchWarpChanged = latestOnTouchWarpChanged,
-                                            onTap = {
-                                                if (isUninstallMode) {
-                                                    onUninstallApp(entry.app)
-                                                } else {
-                                                    onAppTap(entry.app)
-                                                }
-                                            },
-                                            onHoldToggleComplete = {
-                                                if (!isUninstallMode) {
-                                                    when (onToggleHomeApp(entry.app)) {
-                                                        HomePinResult.ADDED -> {
-                                                            showFeedback("Added ${entry.app.label}")
-                                                        }
-
-                                                        HomePinResult.REMOVED -> {
-                                                            showFeedback("Removed ${entry.app.label}")
-                                                        }
-
-                                                        HomePinResult.FULL -> {
-                                                            showFeedback("Main screen full ($MAX_HOME_APPS max)")
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
-                            }
+                            key = { _, row -> row.key }
+                        ) { _, row ->
+                            SearchResultsRow(
+                                row = row,
+                                showPinnedDotForPinned = !isUninstallMode,
+                                isSearchOpen = isSearchOpen,
+                                searchMode = searchMode,
+                                containerColor = iconContainerColor,
+                                monochromeIcons = monochromeIcons,
+                                sharedRotationDegreesProvider = sharedRotationDegreesProvider,
+                                haptics = haptics,
+                                getAppIcon = getAppIcon,
+                                itemWidth = itemWidth,
+                                shapeSize = shapeSize,
+                                iconBoxSize = iconBoxSize,
+                                maxRadiusPx = maxRadiusPx,
+                                resolveHomeCenter = resolveHomeCenter,
+                                transitionProgressProvider = transitionProgressProvider,
+                                wavyActivationProvider = wavyActivationProvider,
+                                timeSecondsProvider = timeSecondsProvider,
+                                onTouchWarpChanged = latestOnTouchWarpChanged,
+                                onTap = handleAppTap,
+                                onHoldToggleComplete = handleHoldToggleComplete
+                            )
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchResultsRow(
+    row: SearchDisplayRow,
+    showPinnedDotForPinned: Boolean,
+    isSearchOpen: Boolean,
+    searchMode: SearchMode,
+    containerColor: Color,
+    monochromeIcons: Boolean,
+    sharedRotationDegreesProvider: () -> Float,
+    haptics: HapticFeedbackController,
+    getAppIcon: (String) -> ImageBitmap?,
+    itemWidth: Dp,
+    shapeSize: Dp,
+    iconBoxSize: Dp,
+    maxRadiusPx: Float,
+    resolveHomeCenter: (String, Boolean) -> Offset?,
+    transitionProgressProvider: () -> Float,
+    wavyActivationProvider: () -> Float,
+    timeSecondsProvider: () -> Float,
+    onTouchWarpChanged: (Offset?, Float) -> Unit,
+    onTap: (AppInfo) -> Unit,
+    onHoldToggleComplete: (AppInfo) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(
+            space = 10.dp,
+            alignment = Alignment.CenterHorizontally
+        ),
+        verticalAlignment = Alignment.Top
+    ) {
+        row.entries.forEach { entry ->
+            key(entry.app.packageName) {
+                SearchAppItem(
+                    app = entry.app,
+                    shapeIndex = entry.shapeIndex,
+                    isPinnedToHome = entry.isPinnedToHome,
+                    showPinnedDot = showPinnedDotForPinned && entry.isPinnedToHome,
+                    isSearchOpen = isSearchOpen,
+                    searchMode = searchMode,
+                    containerColor = containerColor,
+                    monochromeIcons = monochromeIcons,
+                    sharedRotationDegreesProvider = sharedRotationDegreesProvider,
+                    haptics = haptics,
+                    icon = getAppIcon(entry.app.packageName),
+                    itemWidth = itemWidth,
+                    shapeSize = shapeSize,
+                    iconBoxSize = iconBoxSize,
+                    maxRadiusPx = maxRadiusPx,
+                    resolveHomeCenter = resolveHomeCenter,
+                    transitionProgressProvider = transitionProgressProvider,
+                    wavyActivationProvider = wavyActivationProvider,
+                    timeSecondsProvider = timeSecondsProvider,
+                    onTouchWarpChanged = onTouchWarpChanged,
+                    onTap = onTap,
+                    onHoldToggleComplete = onHoldToggleComplete
+                )
             }
         }
     }
@@ -814,13 +842,13 @@ private fun SearchAppItem(
     shapeSize: Dp,
     iconBoxSize: Dp,
     maxRadiusPx: Float,
-    homeCenterProvider: () -> Offset?,
+    resolveHomeCenter: (String, Boolean) -> Offset?,
     transitionProgressProvider: () -> Float,
     wavyActivationProvider: () -> Float,
     timeSecondsProvider: () -> Float,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
-    onTap: () -> Unit,
-    onHoldToggleComplete: () -> Unit
+    onTap: (AppInfo) -> Unit,
+    onHoldToggleComplete: (AppInfo) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -830,8 +858,9 @@ private fun SearchAppItem(
     val topPaddingPx = with(density) { SEARCH_ITEM_VERTICAL_PADDING.toPx() }
 
     // Measured on the outer non-translating Box so graphicsLayer glide never creates a layout feedback loop.
-    // Never read targetIconCenterInRootState.value in composition.
-    val targetIconCenterInRootState = remember(app.packageName) { mutableStateOf<Offset?>(null) }
+    // Stored as unboxed floats and never read in composition.
+    val targetCenterXState = remember(app.packageName) { mutableFloatStateOf(Float.NaN) }
+    val targetCenterYState = remember(app.packageName) { mutableFloatStateOf(Float.NaN) }
     var isHeld by remember { mutableStateOf(false) }
     // Never read holdProgressState.floatValue in composition; read strictly in graphicsLayer/ShapeProgressRing.
     val holdProgressState = remember { mutableFloatStateOf(0f) }
@@ -845,6 +874,7 @@ private fun SearchAppItem(
         )
     }
 
+    val latestApp by rememberUpdatedState(app)
     val latestIsSearchOpen by rememberUpdatedState(isSearchOpen)
     val latestHaptics by rememberUpdatedState(haptics)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
@@ -878,10 +908,14 @@ private fun SearchAppItem(
             .width(itemWidth)
             .onGloballyPositioned { coords ->
                 val bounds = coords.boundsInRoot()
-                targetIconCenterInRootState.value = Offset(
-                    x = bounds.left + bounds.width * 0.5f,
-                    y = bounds.top + topPaddingPx + iconBoxSizePx * 0.5f
-                )
+                val cx = bounds.left + bounds.width * 0.5f
+                val cy = bounds.top + topPaddingPx + iconBoxSizePx * 0.5f
+                if (targetCenterXState.floatValue != cx) {
+                    targetCenterXState.floatValue = cx
+                }
+                if (targetCenterYState.floatValue != cy) {
+                    targetCenterYState.floatValue = cy
+                }
             }
     ) {
         Column(
@@ -891,12 +925,13 @@ private fun SearchAppItem(
                 .graphicsLayer {
                     val progress = transitionProgressProvider().coerceIn(0f, 1f)
                     val remaining = 1f - progress
-                    val homeCenter = homeCenterProvider()
-                    val target = targetIconCenterInRootState.value
+                    val homeCenter = resolveHomeCenter(app.packageName, isPinnedToHome)
                     if (homeCenter != null && remaining > 0.0001f) {
-                        if (target != null) {
-                            translationX = (homeCenter.x - target.x) * remaining
-                            translationY = (homeCenter.y - target.y) * remaining
+                        val targetX = targetCenterXState.floatValue
+                        val targetY = targetCenterYState.floatValue
+                        if (!targetX.isNaN() && !targetY.isNaN()) {
+                            translationX = (homeCenter.x - targetX) * remaining
+                            translationY = (homeCenter.y - targetY) * remaining
                             alpha = 1f
                         } else {
                             alpha = 0f
@@ -940,7 +975,7 @@ private fun SearchAppItem(
                                 }
                             }
                             if (!cancelledByDrag && latestIsSearchOpen) {
-                                latestOnTap()
+                                latestOnTap(latestApp)
                             }
                         }
                         return@pointerInput
@@ -959,8 +994,10 @@ private fun SearchAppItem(
 
                             isHeld = true
                             holdProgressState.floatValue = 0f
-                            targetIconCenterInRootState.value?.let { center ->
-                                latestOnTouchWarpChanged(center, 0.35f)
+                            val startX = targetCenterXState.floatValue
+                            val startY = targetCenterYState.floatValue
+                            if (!startX.isNaN() && !startY.isNaN()) {
+                                latestOnTouchWarpChanged(Offset(startX, startY), 0.35f)
                             }
 
                             val startNanos = withFrameNanos { it }
@@ -974,8 +1011,10 @@ private fun SearchAppItem(
                                 }
                                 if (releasedOrCancelled || !latestIsSearchOpen) break
                                 holdProgressState.floatValue = progress
-                                targetIconCenterInRootState.value?.let { center ->
-                                    latestOnTouchWarpChanged(center, 0.35f + 0.65f * progress)
+                                val cx = targetCenterXState.floatValue
+                                val cy = targetCenterYState.floatValue
+                                if (!cx.isNaN() && !cy.isNaN()) {
+                                    latestOnTouchWarpChanged(Offset(cx, cy), 0.35f + 0.65f * progress)
                                 }
                                 if (progress >= 1f) {
                                     completed = true
@@ -983,7 +1022,7 @@ private fun SearchAppItem(
                                     latestOnTouchWarpChanged(null, 0f)
                                     isHeld = false
                                     holdProgressState.floatValue = 0f
-                                    latestOnHoldToggleComplete()
+                                    latestOnHoldToggleComplete(latestApp)
                                     break
                                 } else {
                                     latestHaptics.onHoldProgress(progress)
@@ -1027,7 +1066,7 @@ private fun SearchAppItem(
                                 val pressDurationMs = (releaseUptimeMs - downUptimeMs).coerceAtLeast(0L)
                                 // Zero vibration when tapping an app in Search to open it.
                                 if (!cancelledByDrag && latestIsSearchOpen && pressDurationMs <= TAP_MAX_DURATION_MS) {
-                                    latestOnTap()
+                                    latestOnTap(latestApp)
                                 }
                             }
                         }
@@ -1136,12 +1175,13 @@ private fun BoxScope.SearchRotatingShapeContent(
     holdProgressProvider: () -> Float,
     sharedRotationDegreesProvider: () -> Float
 ) {
-    val rotationDegreesProvider = remember(packageName, sharedRotationDegreesProvider) {
+    val packagePhaseOffset = remember(packageName) {
+        Math.floorMod(packageName.hashCode(), 360).toFloat()
+    }
+    val rotationDegreesProvider = remember(packagePhaseOffset, sharedRotationDegreesProvider) {
         {
-            computeSharedPackageRotationDegrees(
-                packageName = packageName,
-                sharedRotationDegrees = sharedRotationDegreesProvider()
-            )
+            val raw = (sharedRotationDegreesProvider() + packagePhaseOffset) % 360f
+            if (raw < 0f) raw + 360f else raw
         }
     }
     ExpressiveAppIcon(
@@ -1163,13 +1203,4 @@ private fun BoxScope.SearchRotatingShapeContent(
             modifier = Modifier.matchParentSize()
         )
     }
-}
-
-private fun computeSharedPackageRotationDegrees(
-    packageName: String,
-    sharedRotationDegrees: Float
-): Float {
-    val packagePhaseOffset = Math.floorMod(packageName.hashCode(), 360).toFloat()
-    val raw = (sharedRotationDegrees + packagePhaseOffset) % 360f
-    return if (raw < 0f) raw + 360f else raw
 }

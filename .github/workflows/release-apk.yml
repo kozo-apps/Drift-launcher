@@ -1,0 +1,237 @@
+name: Build & Release Signed APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Optional release tag (defaults to v<versionName> from meta.json)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing keystore
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          IS_RELEASE_TRIGGER="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]] || \
+             [[ "${GITHUB_REF}" == refs/tags/v* ]] || \
+             [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            IS_RELEASE_TRIGGER="true"
+          fi
+
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
+            if [[ -z "${KEYSTORE_PASSWORD:-}" || -z "${KEY_ALIAS:-}" || -z "${KEY_PASSWORD:-}" ]]; then
+              echo "Signing configuration incomplete: KEYSTORE_BASE64 is set, but one or more of KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD is missing." >&2
+              exit 1
+            fi
+
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+            chmod 600 "${KEYSTORE_FILE}"
+
+            if [[ ! -s "${KEYSTORE_FILE}" ]]; then
+              echo "Decoded release keystore file is empty." >&2
+              exit 1
+            fi
+
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+          else
+            if [[ "${IS_RELEASE_TRIGGER}" == "true" ]]; then
+              echo "ERROR: KEYSTORE_BASE64 secret is missing for release trigger (${GITHUB_EVENT_NAME} / ${GITHUB_REF}). Refusing to build an unsigned release." >&2
+              exit 1
+            fi
+
+            echo "No signing secrets available for ${GITHUB_EVENT_NAME}; proceeding with unsigned release verification build."
+            echo "signed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run unit tests and assemble release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest testReleaseUnitTest assembleRelease --stacktrace
+
+      - name: Verify signature, generate dist/meta.json, and stage release APK
+        env:
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+
+          OUTPUT_META="app/build/outputs/apk/release/output-metadata.json"
+          if [[ ! -s "$OUTPUT_META" ]]; then
+            echo "Missing or empty $OUTPUT_META" >&2
+            exit 1
+          fi
+
+          PACKAGE_NAME=$(jq -r '.applicationId' "$OUTPUT_META")
+          BUILD_TYPE=$(jq -r '.variantName' "$OUTPUT_META")
+          VERSION_CODE=$(jq -r '.elements[0].versionCode' "$OUTPUT_META")
+          VERSION_NAME=$(jq -r '.elements[0].versionName' "$OUTPUT_META")
+          APK_FILE=$(jq -r '.elements[0].outputFile' "$OUTPUT_META")
+          APK_PATH="app/build/outputs/apk/release/${APK_FILE}"
+
+          if [[ "$BUILD_TYPE" != "release" ]]; then
+            echo "Expected buildType 'release' in $OUTPUT_META, got '$BUILD_TYPE'" >&2
+            exit 1
+          fi
+
+          if [[ ! -s "$APK_PATH" ]]; then
+            echo "Missing or empty APK at $APK_PATH" >&2
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools"
+
+          if [[ "${IS_SIGNED}" == "true" ]]; then
+            if [[ "$APK_FILE" != "app-release.apk" ]]; then
+              echo "Expected signed APK 'app-release.apk', got '$APK_FILE'" >&2
+              exit 1
+            fi
+
+            APKSIGNER_BIN=$(find "$BUILD_TOOLS_DIR" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+            if [[ -z "$APKSIGNER_BIN" || ! -x "$APKSIGNER_BIN" ]]; then
+              echo "Missing executable apksigner under $BUILD_TOOLS_DIR" >&2
+              exit 1
+            fi
+            "$APKSIGNER_BIN" verify --verbose "$APK_PATH"
+          else
+            if [[ "$APK_FILE" != "app-release-unsigned.apk" ]]; then
+              echo "Expected unsigned APK 'app-release-unsigned.apk', got '$APK_FILE'" >&2
+              exit 1
+            fi
+          fi
+
+          AAPT2_BIN=$(find "$BUILD_TOOLS_DIR" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -z "$AAPT2_BIN" || ! -x "$AAPT2_BIN" ]]; then
+            echo "Missing executable aapt2 under $BUILD_TOOLS_DIR" >&2
+            exit 1
+          fi
+
+          BADGING=$("$AAPT2_BIN" dump badging "$APK_PATH" | awk '/^package:/ && !seen { print; seen=1 }')
+          APK_PKG=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          APK_VC=$(printf '%s\n' "$BADGING" | sed -n "s/.* versionCode='\([^']*\)'.*/\1/p")
+          APK_VN=$(printf '%s\n' "$BADGING" | sed -n "s/.* versionName='\([^']*\)'.*/\1/p")
+          if [[ "$APK_PKG" != "$PACKAGE_NAME" || "$APK_VC" != "$VERSION_CODE" || "$APK_VN" != "$VERSION_NAME" ]]; then
+            echo "Metadata mismatch between output-metadata.json and aapt2 dump badging" >&2
+            echo "output-metadata: packageName=$PACKAGE_NAME versionCode=$VERSION_CODE versionName=$VERSION_NAME" >&2
+            echo "aapt2 badging:   packageName=$APK_PKG versionCode=$APK_VC versionName=$APK_VN" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          if [[ "${IS_SIGNED}" == "true" ]]; then
+            DEST_APK="dist/drift-launcher-v${VERSION_NAME}-release.apk"
+          else
+            DEST_APK="dist/drift-launcher-v${VERSION_NAME}-release-unsigned.apk"
+          fi
+          cp "$APK_PATH" "$DEST_APK"
+
+          jq -n \
+            --arg packageName "$PACKAGE_NAME" \
+            --argjson versionCode "$VERSION_CODE" \
+            --arg versionName "$VERSION_NAME" \
+            --arg buildType "$BUILD_TYPE" \
+            '{packageName: $packageName, versionCode: $versionCode, versionName: $versionName, buildType: $buildType}' \
+            > dist/meta.json
+
+          test -s "$DEST_APK"
+          test -s dist/meta.json
+          jq -e '
+            (.packageName | type == "string" and length > 0) and
+            (.versionCode | type == "number") and
+            (.versionName | type == "string" and length > 0) and
+            (.buildType == "release")
+          ' dist/meta.json
+
+          cat dist/meta.json
+          ls -lh dist/
+
+      - name: Upload release APK and metadata artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-launcher-release-apk
+          path: |
+            dist/*.apk
+            dist/meta.json
+          if-no-files-found: error
+
+      - name: Determine release metadata
+        id: release_meta
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION_NAME=$(jq -r '.versionName' dist/meta.json)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG_NAME}" ]]; then
+            TAG_NAME="${INPUT_TAG_NAME}"
+          else
+            TAG_NAME="v${VERSION_NAME}"
+          fi
+
+          if [[ "${TAG_NAME}" == *"-alpha"* || "${TAG_NAME}" == *"-beta"* || "${TAG_NAME}" == *"-rc"* || \
+                "${VERSION_NAME}" == *"-alpha"* || "${VERSION_NAME}" == *"-beta"* || "${VERSION_NAME}" == *"-rc"* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.signing.outputs.signed == 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          name: Drift Launcher ${{ steps.release_meta.outputs.tag_name }}
+          prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/meta.json
+
+      - name: Clean up temporary release keystore
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/release.keystore"

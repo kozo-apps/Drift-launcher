@@ -52,6 +52,7 @@ class AppRepository(
     private val appContext: Context = context.applicationContext
     private val launcherApps: LauncherApps? = appContext.getSystemService(LauncherApps::class.java)
     private val packageManager: PackageManager = appContext.packageManager
+    private val iconSizePx: Int = computeIconSizePx(appContext.resources.displayMetrics.density)
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val refreshLock = Any()
@@ -134,15 +135,17 @@ class AppRepository(
             if (isDisposed.get()) return
             activeRefreshJob?.cancel()
             activeRefreshJob = repoScope.launch(Dispatchers.IO) {
-                val apps = queryLaunchableApps()
+                val queryResult = queryLaunchableAppsWithActivities()
+                val apps = queryResult.apps
+                val activitiesByPackage = queryResult.activitiesByPackage
                 if (!isActive || isDisposed.get()) return@launch
 
                 val activePackages = apps.mapTo(HashSet(apps.size)) { it.packageName }
                 iconCache.keys.removeAll { it !in activePackages }
                 uninstallableCache.keys.removeAll { it !in activePackages }
-                _installedAppsFlow.value = apps
 
-                // Pre-populate uninstallable flags off the main thread for O(1) Search filtering.
+                // Pre-populate uninstallable flags off the main thread BEFORE emitting apps
+                // so Uninstall Search filtering is always O(1) with zero main-thread IPC.
                 val selfPackage = appContext.packageName
                 for (app in apps) {
                     if (!isActive || isDisposed.get()) return@launch
@@ -151,31 +154,45 @@ class AppRepository(
                         val uninstallable = if (pkg == selfPackage) {
                             false
                         } else {
-                            val info = getApplicationInfoCompat(pkg)
-                            info != null && isUninstallableFlags(
+                            val appInfo = activitiesByPackage[pkg]?.applicationInfo
+                                ?: getApplicationInfoCompat(pkg)
+                            appInfo != null && isUninstallableFlags(
                                 isSelf = false,
-                                applicationFlags = info.flags
+                                applicationFlags = appInfo.flags
                             )
                         }
                         uninstallableCache[pkg] = uninstallable
                     }
                 }
 
-                // Pre-decode and cache foreground-extracted ImageBitmaps off the main thread.
+                _installedAppsFlow.value = apps
+
+                // Pre-decode foreground-only exact-pixel ImageBitmaps and prime GPU upload
+                // via prepareToDraw() strictly off the main thread on Dispatchers.Default.
                 withContext(Dispatchers.Default) {
                     var newlyDecodedInBatch = 0
+                    var firstBatchFlushed = false
                     for (app in apps) {
                         if (!isActive || isDisposed.get()) return@withContext
                         val pkg = app.packageName
                         if (iconCache.containsKey(pkg)) continue
                         if (!inFlightIcons.add(pkg)) continue
                         try {
-                            val decoded = decodeAppIconBitmap(pkg)
+                            val decoded = decodeAppIconBitmap(
+                                packageName = pkg,
+                                preloadedActivity = activitiesByPackage[pkg]
+                            )
                             if (decoded != null) {
                                 iconCache.putIfAbsent(pkg, decoded)
                                 newlyDecodedInBatch++
-                                if (newlyDecodedInBatch >= ICON_PRECACHE_BATCH_SIZE) {
+                                val batchThreshold = if (firstBatchFlushed) {
+                                    ICON_PRECACHE_BATCH_SIZE
+                                } else {
+                                    ICON_PRECACHE_FIRST_BATCH_SIZE
+                                }
+                                if (newlyDecodedInBatch >= batchThreshold) {
                                     newlyDecodedInBatch = 0
+                                    firstBatchFlushed = true
                                     bumpIconCacheVersion()
                                 }
                             }
@@ -257,10 +274,17 @@ class AppRepository(
         }
     }
 
-    private fun decodeAppIconBitmap(packageName: String): ImageBitmap? {
-        val drawable = getAppIconDrawable(packageName) ?: return null
+    private fun decodeAppIconBitmap(
+        packageName: String,
+        preloadedActivity: LauncherActivityInfo? = null
+    ): ImageBitmap? {
+        val drawable = preloadedActivity?.let { activity ->
+            runCatching { activity.getBadgedIcon(0) }.getOrNull()
+        } ?: getAppIconDrawable(packageName) ?: return null
         return runCatching {
-            renderAppIconBitmap(drawable).asImageBitmap()
+            val imageBitmap = renderAppIconBitmap(drawable).asImageBitmap()
+            runCatching { imageBitmap.prepareToDraw() }
+            imageBitmap
         }.getOrNull()
     }
 
@@ -269,18 +293,19 @@ class AppRepository(
     }
 
     private fun renderAppIconBitmap(drawable: Drawable): Bitmap {
+        val targetSize = iconSizePx
         val foreground = (drawable as? AdaptiveIconDrawable)?.foreground
         if (foreground != null) {
-            val bitmap = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888)
+            val bitmap = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
-            val inset = (ICON_SIZE_PX * AdaptiveIconDrawable.getExtraInsetFraction()).roundToInt()
+            val inset = (targetSize * AdaptiveIconDrawable.getExtraInsetFraction()).roundToInt()
             val previousBounds = foreground.copyBounds()
             try {
                 foreground.setBounds(
                     -inset,
                     -inset,
-                    ICON_SIZE_PX + inset,
-                    ICON_SIZE_PX + inset
+                    targetSize + inset,
+                    targetSize + inset
                 )
                 foreground.draw(canvas)
             } finally {
@@ -288,7 +313,11 @@ class AppRepository(
             }
             return bitmap
         }
-        return drawable.toBitmap(width = ICON_SIZE_PX, height = ICON_SIZE_PX)
+        return drawable.toBitmap(
+            width = targetSize,
+            height = targetSize,
+            config = Bitmap.Config.ARGB_8888
+        )
     }
 
     fun getAppIconDrawable(packageName: String): Drawable? {
@@ -411,27 +440,38 @@ class AppRepository(
         runCatching { onPackageRemoved?.invoke(normalized) }
     }
 
-    private fun queryLaunchableApps(): List<AppInfo> {
+    private class LaunchableAppsQueryResult(
+        val apps: List<AppInfo>,
+        val activitiesByPackage: Map<String, LauncherActivityInfo>
+    )
+
+    private fun queryLaunchableAppsWithActivities(): LaunchableAppsQueryResult {
         val selfPackage = appContext.packageName
         val launcherActivities = runCatching {
             launcherApps?.getActivityList(null, Process.myUserHandle())
         }.getOrNull()
 
+        val activitiesByPackage = LinkedHashMap<String, LauncherActivityInfo>()
         val rawApps = if (!launcherActivities.isNullOrEmpty()) {
-            extractFromLauncherActivities(launcherActivities, selfPackage)
+            extractFromLauncherActivities(launcherActivities, selfPackage, activitiesByPackage)
         } else {
             extractFromPackageManager(selfPackage)
         }
 
-        return rawApps.sortedWith(
+        val sorted = rawApps.sortedWith(
             compareBy<AppInfo> { it.label.lowercase(Locale.getDefault()) }
                 .thenBy { it.packageName }
+        )
+        return LaunchableAppsQueryResult(
+            apps = sorted,
+            activitiesByPackage = activitiesByPackage
         )
     }
 
     private fun extractFromLauncherActivities(
         activities: List<LauncherActivityInfo>,
-        selfPackage: String
+        selfPackage: String,
+        activitiesByPackageOut: MutableMap<String, LauncherActivityInfo>
     ): List<AppInfo> {
         val groupedByPackage = LinkedHashMap<String, MutableList<LauncherActivityInfo>>()
         for (info in activities) {
@@ -451,6 +491,7 @@ class AppRepository(
                 candidates.firstOrNull { it.componentName.className == primaryClassName }
                     ?: candidates[0]
             }
+            activitiesByPackageOut[pkg] = primary
             val label = primary.label?.toString()?.trim().orEmpty().ifBlank { pkg }
             result.add(
                 AppInfo(
@@ -571,9 +612,19 @@ class AppRepository(
     }
 
     companion object {
-        private const val ICON_SIZE_PX = 128
-        private const val ICON_PRECACHE_BATCH_SIZE = 8
+        private const val ICON_TARGET_DP = 40f
+        private const val MIN_ICON_SIZE_PX = 72
+        private const val MAX_ICON_SIZE_PX = 160
+        private const val ICON_PRECACHE_FIRST_BATCH_SIZE = 6
+        private const val ICON_PRECACHE_BATCH_SIZE = 16
         private const val ANDROID_RESOLVER_PACKAGE = "android"
+
+        internal fun computeIconSizePx(density: Float): Int {
+            val safeDensity = if (density.isFinite() && density > 0f) density else 2f
+            return (ICON_TARGET_DP * safeDensity)
+                .roundToInt()
+                .coerceIn(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX)
+        }
 
         internal fun isUninstallableFlags(isSelf: Boolean, applicationFlags: Int): Boolean {
             if (isSelf) return false
