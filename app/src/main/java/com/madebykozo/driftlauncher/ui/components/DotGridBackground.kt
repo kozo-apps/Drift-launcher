@@ -1,26 +1,33 @@
 package com.madebykozo.driftlauncher.ui.components
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VectorConverter
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.lerp as lerpOffset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -32,11 +39,16 @@ import com.madebykozo.driftlauncher.ui.theme.DarkGridLineColor
 import com.madebykozo.driftlauncher.ui.theme.LightGridBackgroundColor
 import com.madebykozo.driftlauncher.ui.theme.LightGridDotColor
 import com.madebykozo.driftlauncher.ui.theme.LightGridLineColor
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.hypot
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 private val BaseDotRadius = 1.5.dp
@@ -54,20 +66,266 @@ private val LightGridHighlightDotColor = Color(0xFF747A8A)
 // Peak of (1 - t)^2 * sin(PI * t) on [0, 1] occurs near t = 0.273 with value ~0.4005.
 private const val FalloffPeakNormalization = 0.4005f
 
-private data class GridPoint(val col: Int, val row: Int)
+private class StaticGridBitmapCache {
+    private var bitmap: Bitmap? = null
+    private var imageBitmap: ImageBitmap? = null
+    private var cachedWidthPx: Int = 0
+    private var cachedHeightPx: Int = 0
+    private var cachedDarkTheme: Boolean = false
+    private var cachedSpacingPx: Float = 0f
+    private var cachedBaseRadiusPx: Float = 0f
 
-private data class GridSegment(val from: GridPoint, val to: GridPoint)
+    fun getOrBuild(
+        widthPx: Int,
+        heightPx: Int,
+        isDarkTheme: Boolean,
+        spacingPx: Float,
+        baseRadiusPx: Float,
+        backgroundColor: Color,
+        baseDotColor: Color
+    ): ImageBitmap? {
+        if (widthPx <= 0 || heightPx <= 0 || spacingPx <= 0f) return null
 
-private data class WarpedDotResult(
-    val offset: Offset,
-    val normalizedFalloff: Float
-)
+        val existing = imageBitmap
+        if (
+            existing != null &&
+            cachedWidthPx == widthPx &&
+            cachedHeightPx == heightPx &&
+            cachedDarkTheme == isDarkTheme &&
+            cachedSpacingPx == spacingPx &&
+            cachedBaseRadiusPx == baseRadiusPx
+        ) {
+            return existing
+        }
+
+        val newBitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val androidCanvas = AndroidCanvas(newBitmap)
+        androidCanvas.drawColor(backgroundColor.toArgb())
+
+        val dotPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            style = AndroidPaint.Style.FILL
+            color = baseDotColor.toArgb()
+        }
+
+        val maxCol = (widthPx / spacingPx).toInt() + 1
+        val maxRow = (heightPx / spacingPx).toInt() + 1
+        val widthF = widthPx.toFloat()
+        val heightF = heightPx.toFloat()
+
+        for (row in 0..maxRow) {
+            val cy = (row + 0.5f) * spacingPx
+            if (cy < -baseRadiusPx || cy > heightF + baseRadiusPx) continue
+            for (col in 0..maxCol) {
+                val cx = (col + 0.5f) * spacingPx
+                if (cx >= -baseRadiusPx && cx <= widthF + baseRadiusPx) {
+                    androidCanvas.drawCircle(cx, cy, baseRadiusPx, dotPaint)
+                }
+            }
+        }
+        newBitmap.prepareToDraw()
+
+        val newImageBitmap = newBitmap.asImageBitmap()
+        bitmap = newBitmap
+        imageBitmap = newImageBitmap
+        cachedWidthPx = widthPx
+        cachedHeightPx = heightPx
+        cachedDarkTheme = isDarkTheme
+        cachedSpacingPx = spacingPx
+        cachedBaseRadiusPx = baseRadiusPx
+        return newImageBitmap
+    }
+
+    fun clear() {
+        bitmap = null
+        imageBitmap = null
+        cachedWidthPx = 0
+        cachedHeightPx = 0
+        cachedSpacingPx = 0f
+        cachedBaseRadiusPx = 0f
+    }
+}
+
+private class WanderingLineState {
+    val trailFromCol = IntArray(MaxTrailSegments)
+    val trailFromRow = IntArray(MaxTrailSegments)
+    val trailToCol = IntArray(MaxTrailSegments)
+    val trailToRow = IntArray(MaxTrailSegments)
+    var trailHead: Int = 0
+    var trailCount: Int = 0
+
+    var hasActive: Boolean = false
+    var activeFromCol: Int = 0
+    var activeFromRow: Int = 0
+    var activeToCol: Int = 0
+    var activeToRow: Int = 0
+
+    // Pre-allocated scratch buffers for pickNextNeighbor (at most 8 neighbors).
+    val validCols = IntArray(8)
+    val validRows = IntArray(8)
+    val candidateCols = IntArray(8)
+    val candidateRows = IntArray(8)
+    val freshCols = IntArray(8)
+    val freshRows = IntArray(8)
+
+    // Observed strictly inside Canvas draw block — zero recompositions per frame.
+    val activeProgressState = mutableFloatStateOf(0f)
+
+    fun clear() {
+        trailHead = 0
+        trailCount = 0
+        hasActive = false
+        activeProgressState.floatValue = 0f
+    }
+
+    fun pushTrailSegment(fromCol: Int, fromRow: Int, toCol: Int, toRow: Int) {
+        val writeIndex = if (trailCount < MaxTrailSegments) {
+            val idx = (trailHead + trailCount) % MaxTrailSegments
+            trailCount++
+            idx
+        } else {
+            val idx = trailHead
+            trailHead = (trailHead + 1) % MaxTrailSegments
+            idx
+        }
+        trailFromCol[writeIndex] = fromCol
+        trailFromRow[writeIndex] = fromRow
+        trailToCol[writeIndex] = toCol
+        trailToRow[writeIndex] = toRow
+    }
+
+    private fun isRecentlyVisited(col: Int, row: Int): Boolean {
+        for (i in 0 until trailCount) {
+            val idx = (trailHead + i) % MaxTrailSegments
+            if (
+                (trailFromCol[idx] == col && trailFromRow[idx] == row) ||
+                (trailToCol[idx] == col && trailToRow[idx] == row)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun pickNextNeighbor(
+        fromCol: Int,
+        fromRow: Int,
+        prevCol: Int,
+        prevRow: Int,
+        hasPrev: Boolean,
+        cols: Int,
+        rows: Int,
+        random: Random
+    ) {
+        var validCount = 0
+        for (dr in -1..1) {
+            for (dc in -1..1) {
+                if (dc == 0 && dr == 0) continue
+                val nc = fromCol + dc
+                val nr = fromRow + dr
+                if (nc in 0 until cols && nr in 0 until rows) {
+                    validCols[validCount] = nc
+                    validRows[validCount] = nr
+                    validCount++
+                }
+            }
+        }
+
+        if (validCount == 0) {
+            activeFromCol = fromCol
+            activeFromRow = fromRow
+            activeToCol = fromCol
+            activeToRow = fromRow
+            hasActive = true
+            return
+        }
+
+        var candidateCount = 0
+        if (hasPrev) {
+            for (i in 0 until validCount) {
+                if (validCols[i] != prevCol || validRows[i] != prevRow) {
+                    candidateCols[candidateCount] = validCols[i]
+                    candidateRows[candidateCount] = validRows[i]
+                    candidateCount++
+                }
+            }
+        }
+        if (candidateCount == 0) {
+            for (i in 0 until validCount) {
+                candidateCols[i] = validCols[i]
+                candidateRows[i] = validRows[i]
+            }
+            candidateCount = validCount
+        }
+
+        var freshCount = 0
+        for (i in 0 until candidateCount) {
+            val c = candidateCols[i]
+            val r = candidateRows[i]
+            if (!isRecentlyVisited(c, r)) {
+                freshCols[freshCount] = c
+                freshRows[freshCount] = r
+                freshCount++
+            }
+        }
+
+        val nextCol: Int
+        val nextRow: Int
+        if (freshCount > 0) {
+            val chosen = random.nextInt(freshCount)
+            nextCol = freshCols[chosen]
+            nextRow = freshRows[chosen]
+        } else {
+            val chosen = random.nextInt(candidateCount)
+            nextCol = candidateCols[chosen]
+            nextRow = candidateRows[chosen]
+        }
+
+        activeFromCol = fromCol
+        activeFromRow = fromRow
+        activeToCol = nextCol
+        activeToRow = nextRow
+        hasActive = true
+    }
+}
+
+private fun computeWarpedDotOffset(
+    col: Int,
+    row: Int,
+    spacingPx: Float,
+    applyWarp: Boolean,
+    anchorX: Float,
+    anchorY: Float,
+    radiusPx: Float,
+    radiusSq: Float,
+    maxDisplacementPx: Float
+): Offset {
+    val baseX = (col + 0.5f) * spacingPx
+    val baseY = (row + 0.5f) * spacingPx
+    if (!applyWarp) return Offset(baseX, baseY)
+
+    val dx = baseX - anchorX
+    val dy = baseY - anchorY
+    val distSq = dx * dx + dy * dy
+    if (distSq <= 0.000001f || distSq >= radiusSq) return Offset(baseX, baseY)
+
+    val dist = sqrt(distSq)
+    val t = (dist / radiusPx).coerceIn(0f, 1f)
+    val oneMinusT = 1f - t
+    val rawFalloff = oneMinusT * oneMinusT * sin(t * PI).toFloat()
+    val normalizedFalloff = (rawFalloff / FalloffPeakNormalization).coerceIn(0f, 1f)
+    val push = maxDisplacementPx * normalizedFalloff
+    val invDist = 1f / dist
+    return Offset(
+        x = baseX + dx * invDist * push,
+        y = baseY + dy * invDist * push
+    )
+}
 
 @Composable
 fun DotGridBackground(
     isDarkTheme: Boolean,
-    touchPosition: Offset?,
-    warpIntensity: Float,
+    touchPositionProvider: () -> Offset?,
+    warpIntensityProvider: () -> Float,
     modifier: Modifier = Modifier,
     gridSpacingDp: Dp = GRID_SPACING_DP.dp
 ) {
@@ -82,51 +340,56 @@ fun DotGridBackground(
     var visibleCols by remember { mutableIntStateOf(0) }
     var visibleRows by remember { mutableIntStateOf(0) }
 
-    var trailSegments by remember { mutableStateOf<List<GridSegment>>(emptyList()) }
-    var activeSegment by remember { mutableStateOf<GridSegment?>(null) }
-    var activeProgress by remember { mutableFloatStateOf(0f) }
+    val staticGridCache = remember { StaticGridBitmapCache() }
+    DisposableEffect(staticGridCache) {
+        onDispose {
+            staticGridCache.clear()
+        }
+    }
+
+    val wanderingLineState = remember { WanderingLineState() }
 
     LaunchedEffect(visibleCols, visibleRows) {
         if (visibleCols < 2 || visibleRows < 2) {
-            activeSegment = null
-            trailSegments = emptyList()
-            activeProgress = 0f
+            wanderingLineState.clear()
             return@LaunchedEffect
         }
 
         val rng = Random(System.nanoTime())
-        val existing = activeSegment
-        var currentFrom: GridPoint
-        var currentTo: GridPoint
-        var previousPoint: GridPoint?
+        var prevCol = 0
+        var prevRow = 0
+        var hasPrev = false
 
-        if (
-            existing != null &&
-            existing.from.isInside(visibleCols, visibleRows) &&
-            existing.to.isInside(visibleCols, visibleRows)
-        ) {
-            currentFrom = existing.from
-            currentTo = existing.to
-            previousPoint = trailSegments.lastOrNull()?.from
+        val canReuseActive = wanderingLineState.hasActive &&
+            wanderingLineState.activeFromCol in 0 until visibleCols &&
+            wanderingLineState.activeFromRow in 0 until visibleRows &&
+            wanderingLineState.activeToCol in 0 until visibleCols &&
+            wanderingLineState.activeToRow in 0 until visibleRows
+
+        if (canReuseActive) {
+            if (wanderingLineState.trailCount > 0) {
+                val lastIdx = (wanderingLineState.trailHead + wanderingLineState.trailCount - 1) % MaxTrailSegments
+                prevCol = wanderingLineState.trailFromCol[lastIdx]
+                prevRow = wanderingLineState.trailFromRow[lastIdx]
+                hasPrev = true
+            }
         } else {
             val startCol = (visibleCols / 2).coerceIn(0, visibleCols - 1)
             val startRow = (visibleRows / 2).coerceIn(0, visibleRows - 1)
-            currentFrom = GridPoint(startCol, startRow)
-            previousPoint = null
-            currentTo = pickNextNeighbor(
-                from = currentFrom,
-                previous = null,
-                recentSegments = emptyList(),
+            wanderingLineState.clear()
+            wanderingLineState.pickNextNeighbor(
+                fromCol = startCol,
+                fromRow = startRow,
+                prevCol = 0,
+                prevRow = 0,
+                hasPrev = false,
                 cols = visibleCols,
                 rows = visibleRows,
                 random = rng
             )
-            trailSegments = emptyList()
-            activeProgress = 0f
-            activeSegment = GridSegment(currentFrom, currentTo)
         }
 
-        var progress = activeProgress.coerceIn(0f, 1f)
+        var progress = wanderingLineState.activeProgressState.floatValue.coerceIn(0f, 1f)
         var lastFrameNanos = 0L
 
         while (isActive) {
@@ -137,63 +400,95 @@ fun DotGridBackground(
 
                     while (progress >= 1f) {
                         progress -= 1f
-                        val finished = GridSegment(currentFrom, currentTo)
-                        val updatedTrail = (trailSegments + finished).takeLast(MaxTrailSegments)
-                        trailSegments = updatedTrail
+                        val finishedFromCol = wanderingLineState.activeFromCol
+                        val finishedFromRow = wanderingLineState.activeFromRow
+                        val finishedToCol = wanderingLineState.activeToCol
+                        val finishedToRow = wanderingLineState.activeToRow
 
-                        previousPoint = currentFrom
-                        currentFrom = currentTo
-                        currentTo = pickNextNeighbor(
-                            from = currentFrom,
-                            previous = previousPoint,
-                            recentSegments = updatedTrail,
+                        wanderingLineState.pushTrailSegment(
+                            fromCol = finishedFromCol,
+                            fromRow = finishedFromRow,
+                            toCol = finishedToCol,
+                            toRow = finishedToRow
+                        )
+
+                        prevCol = finishedFromCol
+                        prevRow = finishedFromRow
+                        hasPrev = true
+
+                        wanderingLineState.pickNextNeighbor(
+                            fromCol = finishedToCol,
+                            fromRow = finishedToRow,
+                            prevCol = prevCol,
+                            prevRow = prevRow,
+                            hasPrev = hasPrev,
                             cols = visibleCols,
                             rows = visibleRows,
                             random = rng
                         )
-                        activeSegment = GridSegment(currentFrom, currentTo)
                     }
-                    activeProgress = progress
+                    wanderingLineState.activeProgressState.floatValue = progress
                 }
                 lastFrameNanos = frameNanos
             }
         }
     }
 
-    var lastAnchor by remember { mutableStateOf(touchPosition) }
-    var wasTouching by remember { mutableStateOf(touchPosition != null) }
-    val anchorAnim = remember { Animatable(touchPosition ?: Offset.Zero, Offset.VectorConverter) }
+    val anchorAnim = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    val warpAnim = remember { Animatable(0f) }
+    val hasAnchorState = remember { mutableStateOf(false) }
 
-    LaunchedEffect(touchPosition) {
-        if (touchPosition != null) {
-            val isFreshTouch = !wasTouching || lastAnchor == null
-            lastAnchor = touchPosition
-            wasTouching = true
-            if (isFreshTouch) {
-                anchorAnim.snapTo(touchPosition)
+    val latestTouchProvider = rememberUpdatedState(touchPositionProvider)
+    val latestWarpProvider = rememberUpdatedState(warpIntensityProvider)
+
+    LaunchedEffect(Unit) {
+        var wasTouching = false
+        var anchorJob: Job? = null
+        var warpJob: Job? = null
+        var lastTargetWarp = 0f
+
+        snapshotFlow {
+            latestTouchProvider.value() to latestWarpProvider.value()
+        }.collect { (touchPos, intensity) ->
+            val targetWarp = if (touchPos != null) intensity.coerceIn(0f, 1f) else 0f
+
+            if (touchPos != null) {
+                val isFreshTouch = !wasTouching || !hasAnchorState.value
+                hasAnchorState.value = true
+                wasTouching = true
+                anchorJob?.cancel()
+                if (isFreshTouch) {
+                    anchorAnim.snapTo(touchPos)
+                } else {
+                    anchorJob = launch {
+                        anchorAnim.animateTo(
+                            targetValue = touchPos,
+                            animationSpec = spring(
+                                dampingRatio = 0.85f,
+                                stiffness = 420f
+                            )
+                        )
+                    }
+                }
             } else {
-                anchorAnim.animateTo(
-                    targetValue = touchPosition,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = 420f
-                    )
-                )
+                wasTouching = false
             }
-        } else {
-            wasTouching = false
+
+            if (targetWarp != lastTargetWarp || warpAnim.targetValue != targetWarp) {
+                lastTargetWarp = targetWarp
+                warpJob?.cancel()
+                warpJob = launch {
+                    warpAnim.animateTo(
+                        targetValue = targetWarp,
+                        animationSpec = spring(
+                            dampingRatio = 0.72f,
+                            stiffness = 200f
+                        )
+                    )
+                }
+            }
         }
     }
-
-    val targetWarp = if (touchPosition != null) warpIntensity.coerceIn(0f, 1f) else 0f
-    val animatedWarp by animateFloatAsState(
-        targetValue = targetWarp,
-        animationSpec = spring(
-            dampingRatio = 0.72f,
-            stiffness = 200f
-        ),
-        label = "dotGridWarpIntensity"
-    )
 
     Canvas(
         modifier = modifier
@@ -207,61 +502,87 @@ fun DotGridBackground(
                 }
             }
     ) {
-        drawRect(color = backgroundColor)
-
         val spacingPx = gridSpacingDp.toPx()
         if (spacingPx <= 0f) return@Canvas
 
+        val canvasWidthPx = size.width.roundToInt()
+        val canvasHeightPx = size.height.roundToInt()
+        if (canvasWidthPx <= 0 || canvasHeightPx <= 0) return@Canvas
+
         val baseRadiusPx = BaseDotRadius.toPx()
+        val staticGridBitmap = staticGridCache.getOrBuild(
+            widthPx = canvasWidthPx,
+            heightPx = canvasHeightPx,
+            isDarkTheme = isDarkTheme,
+            spacingPx = spacingPx,
+            baseRadiusPx = baseRadiusPx,
+            backgroundColor = backgroundColor,
+            baseDotColor = baseDotColor
+        )
+
+        if (staticGridBitmap != null) {
+            drawImage(image = staticGridBitmap, topLeft = Offset.Zero)
+        } else {
+            drawRect(color = backgroundColor)
+        }
+
+        val animatedWarp = warpAnim.value
+        val hasAnchor = hasAnchorState.value
+        val anchor = if (hasAnchor) anchorAnim.value else Offset.Zero
+        val applyWarp = hasAnchor && abs(animatedWarp) > 0.001f
+
+        val anchorX = anchor.x
+        val anchorY = anchor.y
         val radiusPx = WarpInfluenceRadius.toPx()
+        val radiusSq = radiusPx * radiusPx
         val maxDisplacementPx = MaxWarpDisplacement.toPx() * animatedWarp
         val positiveWarp = animatedWarp.coerceIn(0f, 1f)
-        val anchor = if (lastAnchor != null) anchorAnim.value else touchPosition
-        val applyWarp = anchor != null && abs(animatedWarp) > 0.001f
+        val maskRadius = radiusPx + baseRadiusPx * 2.5f
 
-        fun warpedDot(col: Int, row: Int): WarpedDotResult {
-            val baseX = (col + 0.5f) * spacingPx
-            val baseY = (row + 0.5f) * spacingPx
-            if (!applyWarp || anchor == null) {
-                return WarpedDotResult(Offset(baseX, baseY), 0f)
-            }
-            val dx = baseX - anchor.x
-            val dy = baseY - anchor.y
-            val dist = hypot(dx, dy)
-            if (dist <= 0.001f || dist >= radiusPx) {
-                return WarpedDotResult(Offset(baseX, baseY), 0f)
-            }
-            val t = (dist / radiusPx).coerceIn(0f, 1f)
-            val oneMinusT = 1f - t
-            val rawFalloff = oneMinusT * oneMinusT * sin(t * PI).toFloat()
-            val normalizedFalloff = (rawFalloff / FalloffPeakNormalization).coerceIn(0f, 1f)
-            val push = maxDisplacementPx * normalizedFalloff
-            val invDist = 1f / dist
-            return WarpedDotResult(
-                offset = Offset(
-                    x = baseX + dx * invDist * push,
-                    y = baseY + dy * invDist * push
-                ),
-                normalizedFalloff = normalizedFalloff
+        if (applyWarp) {
+            // Erase only static dots inside the warp influence circle before redrawing warped dots.
+            drawCircle(
+                color = backgroundColor,
+                radius = maskRadius,
+                center = anchor
             )
         }
 
-        // Draw subtle wandering background line trail using the same warped dot coordinates.
-        val currentActive = activeSegment
+        // Draw subtle wandering background line trail using inline warped dot coordinates.
         val lineStrokePx = WanderingLineStrokeWidth.toPx()
-        val p = activeProgress.coerceIn(0f, 1f)
-        val trail = trailSegments
-        val trailCount = trail.size
+        val p = wanderingLineState.activeProgressState.floatValue.coerceIn(0f, 1f)
+        val trailCount = wanderingLineState.trailCount
+        val trailHead = wanderingLineState.trailHead
 
         for (i in 0 until trailCount) {
-            val seg = trail[i]
+            val idx = (trailHead + i) % MaxTrailSegments
             val stepsBack = trailCount - i
             val continuousAge = (stepsBack - 1) + p
             val alphaFraction = (1f - continuousAge / MaxTrailSegments.toFloat()).coerceIn(0f, 1f)
             val segAlpha = MaxWanderingLineAlpha * alphaFraction
             if (segAlpha > 0.004f) {
-                val startPos = warpedDot(seg.from.col, seg.from.row).offset
-                val endPos = warpedDot(seg.to.col, seg.to.row).offset
+                val startPos = computeWarpedDotOffset(
+                    col = wanderingLineState.trailFromCol[idx],
+                    row = wanderingLineState.trailFromRow[idx],
+                    spacingPx = spacingPx,
+                    applyWarp = applyWarp,
+                    anchorX = anchorX,
+                    anchorY = anchorY,
+                    radiusPx = radiusPx,
+                    radiusSq = radiusSq,
+                    maxDisplacementPx = maxDisplacementPx
+                )
+                val endPos = computeWarpedDotOffset(
+                    col = wanderingLineState.trailToCol[idx],
+                    row = wanderingLineState.trailToRow[idx],
+                    spacingPx = spacingPx,
+                    applyWarp = applyWarp,
+                    anchorX = anchorX,
+                    anchorY = anchorY,
+                    radiusPx = radiusPx,
+                    radiusSq = radiusSq,
+                    maxDisplacementPx = maxDisplacementPx
+                )
                 drawLine(
                     color = lineColor.copy(alpha = segAlpha),
                     start = startPos,
@@ -272,12 +593,35 @@ fun DotGridBackground(
             }
         }
 
-        if (currentActive != null && p > 0.001f) {
+        if (wanderingLineState.hasActive && p > 0.001f) {
             val smoothStep = p * p * (3f - 2f * p)
             val easedP = 0.6f * p + 0.4f * smoothStep
-            val startPos = warpedDot(currentActive.from.col, currentActive.from.row).offset
-            val targetPos = warpedDot(currentActive.to.col, currentActive.to.row).offset
-            val headPos = lerpOffset(startPos, targetPos, easedP)
+            val startPos = computeWarpedDotOffset(
+                col = wanderingLineState.activeFromCol,
+                row = wanderingLineState.activeFromRow,
+                spacingPx = spacingPx,
+                applyWarp = applyWarp,
+                anchorX = anchorX,
+                anchorY = anchorY,
+                radiusPx = radiusPx,
+                radiusSq = radiusSq,
+                maxDisplacementPx = maxDisplacementPx
+            )
+            val targetPos = computeWarpedDotOffset(
+                col = wanderingLineState.activeToCol,
+                row = wanderingLineState.activeToRow,
+                spacingPx = spacingPx,
+                applyWarp = applyWarp,
+                anchorX = anchorX,
+                anchorY = anchorY,
+                radiusPx = radiusPx,
+                radiusSq = radiusSq,
+                maxDisplacementPx = maxDisplacementPx
+            )
+            val headPos = Offset(
+                x = startPos.x + (targetPos.x - startPos.x) * easedP,
+                y = startPos.y + (targetPos.y - startPos.y) * easedP
+            )
             drawLine(
                 color = lineColor.copy(alpha = MaxWanderingLineAlpha),
                 start = startPos,
@@ -287,15 +631,46 @@ fun DotGridBackground(
             )
         }
 
+        if (!applyWarp) return@Canvas
+
+        // Redraw ONLY dots inside the localized warp circle (~30-45 dots instead of 200+).
+        val redrawRadius = maskRadius + baseRadiusPx
+        val redrawRadiusSq = redrawRadius * redrawRadius
         val maxCol = (size.width / spacingPx).toInt() + 1
         val maxRow = (size.height / spacingPx).toInt() + 1
 
-        for (row in 0..maxRow) {
-            for (col in 0..maxCol) {
-                val warped = warpedDot(col, row)
-                val drawX = warped.offset.x
-                val drawY = warped.offset.y
-                val emphasis = warped.normalizedFalloff * positiveWarp
+        val minWarpCol = floor(((anchorX - redrawRadius) / spacingPx) - 0.5f).toInt().coerceIn(0, maxCol)
+        val maxWarpCol = ceil(((anchorX + redrawRadius) / spacingPx) - 0.5f).toInt().coerceIn(0, maxCol)
+        val minWarpRow = floor(((anchorY - redrawRadius) / spacingPx) - 0.5f).toInt().coerceIn(0, maxRow)
+        val maxWarpRow = ceil(((anchorY + redrawRadius) / spacingPx) - 0.5f).toInt().coerceIn(0, maxRow)
+
+        for (row in minWarpRow..maxWarpRow) {
+            val baseY = (row + 0.5f) * spacingPx
+            val dy = baseY - anchorY
+            val dySq = dy * dy
+            for (col in minWarpCol..maxWarpCol) {
+                val baseX = (col + 0.5f) * spacingPx
+                val dx = baseX - anchorX
+                val distSq = dx * dx + dySq
+                if (distSq > redrawRadiusSq) continue
+
+                var drawX = baseX
+                var drawY = baseY
+                var normalizedFalloff = 0f
+
+                if (distSq > 0.000001f && distSq < radiusSq) {
+                    val dist = sqrt(distSq)
+                    val t = (dist / radiusPx).coerceIn(0f, 1f)
+                    val oneMinusT = 1f - t
+                    val rawFalloff = oneMinusT * oneMinusT * sin(t * PI).toFloat()
+                    normalizedFalloff = (rawFalloff / FalloffPeakNormalization).coerceIn(0f, 1f)
+                    val push = maxDisplacementPx * normalizedFalloff
+                    val invDist = 1f / dist
+                    drawX = baseX + dx * invDist * push
+                    drawY = baseY + dy * invDist * push
+                }
+
+                val emphasis = normalizedFalloff * positiveWarp
                 val dotRadius = if (emphasis > 0.001f) {
                     baseRadiusPx * (1f + 0.55f * emphasis)
                 } else {
@@ -322,49 +697,4 @@ fun DotGridBackground(
             }
         }
     }
-}
-
-private fun GridPoint.isInside(cols: Int, rows: Int): Boolean {
-    return col in 0 until cols && row in 0 until rows
-}
-
-private fun pickNextNeighbor(
-    from: GridPoint,
-    previous: GridPoint?,
-    recentSegments: List<GridSegment>,
-    cols: Int,
-    rows: Int,
-    random: Random
-): GridPoint {
-    val validNeighbors = ArrayList<GridPoint>(8)
-    for (dr in -1..1) {
-        for (dc in -1..1) {
-            if (dc == 0 && dr == 0) continue
-            val nc = from.col + dc
-            val nr = from.row + dr
-            if (nc in 0 until cols && nr in 0 until rows) {
-                validNeighbors.add(GridPoint(nc, nr))
-            }
-        }
-    }
-
-    if (validNeighbors.isEmpty()) return from
-
-    val nonBacktrack = if (previous != null) {
-        validNeighbors.filter { it != previous }
-    } else {
-        validNeighbors
-    }
-    val candidates = nonBacktrack.ifEmpty { validNeighbors }
-
-    val recentlyVisited = buildSet {
-        for (seg in recentSegments) {
-            add(seg.from)
-            add(seg.to)
-        }
-    }
-    val freshCandidates = candidates.filter { it !in recentlyVisited }
-    val pool = freshCandidates.ifEmpty { candidates }
-
-    return pool[random.nextInt(pool.size)]
 }

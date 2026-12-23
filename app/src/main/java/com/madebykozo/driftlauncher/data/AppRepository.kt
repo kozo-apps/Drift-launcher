@@ -31,9 +31,18 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AppRepository(
     private val context: Context,
@@ -44,10 +53,19 @@ class AppRepository(
     private val launcherApps: LauncherApps? = appContext.getSystemService(LauncherApps::class.java)
     private val packageManager: PackageManager = appContext.packageManager
 
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val refreshLock = Any()
+    private var activeRefreshJob: Job? = null
+
     private val _installedAppsFlow = MutableStateFlow<List<AppInfo>>(emptyList())
     val installedAppsFlow: StateFlow<List<AppInfo>> = _installedAppsFlow.asStateFlow()
 
+    private val _iconCacheVersion = MutableStateFlow(0)
+    val iconCacheVersion: StateFlow<Int> = _iconCacheVersion.asStateFlow()
+
     private val iconCache = ConcurrentHashMap<String, ImageBitmap>()
+    private val uninstallableCache = ConcurrentHashMap<String, Boolean>()
+    private val inFlightIcons = ConcurrentHashMap.newKeySet<String>()
     private val isDisposed = AtomicBoolean(false)
     private var callbackRegistered = false
     private var packageRemovedReceiverRegistered = false
@@ -59,11 +77,13 @@ class AppRepository(
 
         override fun onPackageAdded(packageName: String, user: UserHandle) {
             iconCache.remove(packageName)
+            uninstallableCache.remove(packageName)
             refreshApps()
         }
 
         override fun onPackageChanged(packageName: String, user: UserHandle) {
             iconCache.remove(packageName)
+            uninstallableCache.remove(packageName)
             refreshApps()
         }
 
@@ -72,7 +92,10 @@ class AppRepository(
             user: UserHandle,
             replacing: Boolean
         ) {
-            packageNames.forEach { iconCache.remove(it) }
+            packageNames.forEach {
+                iconCache.remove(it)
+                uninstallableCache.remove(it)
+            }
             refreshApps()
         }
 
@@ -81,7 +104,10 @@ class AppRepository(
             user: UserHandle,
             replacing: Boolean
         ) {
-            packageNames.forEach { iconCache.remove(it) }
+            packageNames.forEach {
+                iconCache.remove(it)
+                uninstallableCache.remove(it)
+            }
             refreshApps()
         }
     }
@@ -103,14 +129,75 @@ class AppRepository(
     }
 
     fun refreshApps() {
-        val apps = queryLaunchableApps()
-        val activePackages = apps.mapTo(HashSet(apps.size)) { it.packageName }
-        iconCache.keys.removeAll { it !in activePackages }
-        _installedAppsFlow.value = apps
+        if (isDisposed.get()) return
+        synchronized(refreshLock) {
+            if (isDisposed.get()) return
+            activeRefreshJob?.cancel()
+            activeRefreshJob = repoScope.launch(Dispatchers.IO) {
+                val apps = queryLaunchableApps()
+                if (!isActive || isDisposed.get()) return@launch
+
+                val activePackages = apps.mapTo(HashSet(apps.size)) { it.packageName }
+                iconCache.keys.removeAll { it !in activePackages }
+                uninstallableCache.keys.removeAll { it !in activePackages }
+                _installedAppsFlow.value = apps
+
+                // Pre-populate uninstallable flags off the main thread for O(1) Search filtering.
+                val selfPackage = appContext.packageName
+                for (app in apps) {
+                    if (!isActive || isDisposed.get()) return@launch
+                    val pkg = app.packageName
+                    if (!uninstallableCache.containsKey(pkg)) {
+                        val uninstallable = if (pkg == selfPackage) {
+                            false
+                        } else {
+                            val info = getApplicationInfoCompat(pkg)
+                            info != null && isUninstallableFlags(
+                                isSelf = false,
+                                applicationFlags = info.flags
+                            )
+                        }
+                        uninstallableCache[pkg] = uninstallable
+                    }
+                }
+
+                // Pre-decode and cache foreground-extracted ImageBitmaps off the main thread.
+                withContext(Dispatchers.Default) {
+                    var newlyDecodedInBatch = 0
+                    for (app in apps) {
+                        if (!isActive || isDisposed.get()) return@withContext
+                        val pkg = app.packageName
+                        if (iconCache.containsKey(pkg)) continue
+                        if (!inFlightIcons.add(pkg)) continue
+                        try {
+                            val decoded = decodeAppIconBitmap(pkg)
+                            if (decoded != null) {
+                                iconCache.putIfAbsent(pkg, decoded)
+                                newlyDecodedInBatch++
+                                if (newlyDecodedInBatch >= ICON_PRECACHE_BATCH_SIZE) {
+                                    newlyDecodedInBatch = 0
+                                    bumpIconCacheVersion()
+                                }
+                            }
+                        } finally {
+                            inFlightIcons.remove(pkg)
+                        }
+                    }
+                    if (newlyDecodedInBatch > 0) {
+                        bumpIconCacheVersion()
+                    }
+                }
+            }
+        }
     }
 
     fun dispose() {
         if (!isDisposed.compareAndSet(false, true)) return
+        synchronized(refreshLock) {
+            activeRefreshJob?.cancel()
+            activeRefreshJob = null
+        }
+        repoScope.cancel()
         if (callbackRegistered) {
             runCatching { launcherApps?.unregisterCallback(launcherAppsCallback) }
             callbackRegistered = false
@@ -124,8 +211,11 @@ class AppRepository(
     fun isUninstallable(packageName: String): Boolean {
         val normalized = packageName.trim()
         if (normalized.isBlank() || normalized == appContext.packageName) return false
+        uninstallableCache[normalized]?.let { return it }
         val info = getApplicationInfoCompat(normalized) ?: return false
-        return isUninstallableFlags(isSelf = false, applicationFlags = info.flags)
+        val uninstallable = isUninstallableFlags(isSelf = false, applicationFlags = info.flags)
+        uninstallableCache[normalized] = uninstallable
+        return uninstallable
     }
 
     fun requestUninstall(packageName: String): Boolean {
@@ -145,11 +235,37 @@ class AppRepository(
 
     fun getAppIcon(packageName: String): ImageBitmap? {
         iconCache[packageName]?.let { return it }
+        if (packageName.isBlank() || isDisposed.get()) return null
+        enqueueAsyncIconDecode(packageName)
+        return null
+    }
+
+    private fun enqueueAsyncIconDecode(packageName: String) {
+        if (isDisposed.get()) return
+        if (!inFlightIcons.add(packageName)) return
+        repoScope.launch(Dispatchers.Default) {
+            try {
+                if (isDisposed.get() || iconCache.containsKey(packageName)) return@launch
+                val decoded = decodeAppIconBitmap(packageName)
+                if (decoded != null) {
+                    iconCache.putIfAbsent(packageName, decoded)
+                    bumpIconCacheVersion()
+                }
+            } finally {
+                inFlightIcons.remove(packageName)
+            }
+        }
+    }
+
+    private fun decodeAppIconBitmap(packageName: String): ImageBitmap? {
         val drawable = getAppIconDrawable(packageName) ?: return null
-        val bitmap = runCatching {
+        return runCatching {
             renderAppIconBitmap(drawable).asImageBitmap()
-        }.getOrNull() ?: return null
-        return iconCache.putIfAbsent(packageName, bitmap) ?: bitmap
+        }.getOrNull()
+    }
+
+    private fun bumpIconCacheVersion() {
+        _iconCacheVersion.update { it + 1 }
     }
 
     private fun renderAppIconBitmap(drawable: Drawable): Bitmap {
@@ -289,6 +405,8 @@ class AppRepository(
         val normalized = packageName.trim()
         if (normalized.isBlank()) return
         iconCache.remove(normalized)
+        uninstallableCache.remove(normalized)
+        inFlightIcons.remove(normalized)
         refreshApps()
         runCatching { onPackageRemoved?.invoke(normalized) }
     }
@@ -454,6 +572,7 @@ class AppRepository(
 
     companion object {
         private const val ICON_SIZE_PX = 128
+        private const val ICON_PRECACHE_BATCH_SIZE = 8
         private const val ANDROID_RESOLVER_PACKAGE = "android"
 
         internal fun isUninstallableFlags(isSelf: Boolean, applicationFlags: Int): Boolean {

@@ -1,5 +1,7 @@
 package com.madebykozo.driftlauncher.model
 
+import androidx.compose.runtime.Immutable
+
 const val GRID_SPACING_DP: Int = 48
 
 enum class ThemeMode { DARK, LIGHT, SYSTEM }
@@ -14,18 +16,21 @@ enum class HomePinResult { ADDED, REMOVED, FULL }
 
 enum class SearchMode { NORMAL, UNINSTALL }
 
+@Immutable
 data class StatusSnapshot(
     val timeText: String,
     val batteryPercent: Int,
     val notificationCount: Int
 )
 
+@Immutable
 data class AppInfo(
     val packageName: String,
     val label: String,
     val activityName: String
 )
 
+@Immutable
 data class SavedWidget(
     val appWidgetId: Int,
     val orderIndex: Int,
@@ -33,6 +38,7 @@ data class SavedWidget(
     val spanColumns: Int = 2
 )
 
+@Immutable
 data class LauncherSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val aggressiveness: Float = 0.5f,
@@ -47,6 +53,7 @@ data class LauncherSettings(
     val cachedImeHeightPx: Int = 0
 )
 
+@Immutable
 data class GridAppState(
     val packageName: String,
     val gridCol: Int,
@@ -59,6 +66,7 @@ data class GridAppState(
     val shakeTrigger: Long = 0L
 )
 
+@Immutable
 data class NavBarDriftState(
     val searchCenterX: Float,
     val pillCenterX: Float,
@@ -68,13 +76,16 @@ data class NavBarDriftState(
     val searchOnLeft: Boolean = true
 )
 
+@Immutable
 sealed interface ChallengeQuestion
 
+@Immutable
 data class MathQuestion(
     val prompt: String,
     val answer: Int
 ) : ChallengeQuestion
 
+@Immutable
 data class CodingMcqQuestion(
     val snippet: String,
     val prompt: String,

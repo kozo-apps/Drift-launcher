@@ -5,9 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
@@ -15,58 +13,67 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.madebykozo.driftlauncher.ui.theme.rememberExpressiveIconShape
+import com.madebykozo.driftlauncher.ui.theme.getCachedExpressiveShapePath
+
+private class ProgressRingDrawCache {
+    var pathMeasure: PathMeasure? = null
+    var progressPath: Path? = null
+    var boundPath: Path? = null
+}
 
 @Composable
 fun ShapeProgressRing(
     shapeIndex: Int,
-    progress: Float,
+    progress: Float = 0f,
+    progressProvider: (() -> Float)? = null,
     modifier: Modifier = Modifier,
     strokeColor: Color = MaterialTheme.colorScheme.primary,
     trackColor: Color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f),
     strokeWidth: Dp = 4.dp,
-    rotationDegrees: Float = 0f
+    rotationDegrees: Float = 0f,
+    rotationDegreesProvider: (() -> Float)? = null
 ) {
-    if (progress <= 0f) return
+    if (progressProvider == null && progress <= 0f) return
 
-    val clampedProgress = progress.coerceIn(0f, 1f)
-    val shape = rememberExpressiveIconShape(shapeIndex)
-    val shapePath = remember { Path() }
-    val progressPath = remember { Path() }
-    val pathMeasure = remember { PathMeasure() }
-
-    Canvas(
-        modifier = modifier.graphicsLayer {
-            rotationZ = rotationDegrees
-        }
-    ) {
-        if (size.width <= 0f || size.height <= 0f) return@Canvas
-
-        val strokePx = strokeWidth.toPx().coerceAtLeast(1f)
-        val inset = strokePx / 2f
-        val outlineSize = Size(
-            width = (size.width - strokePx).coerceAtLeast(1f),
-            height = (size.height - strokePx).coerceAtLeast(1f)
-        )
-
-        shapePath.reset()
-        when (val outline = shape.createOutline(outlineSize, layoutDirection, this)) {
-            is Outline.Generic -> shapePath.addPath(outline.path)
-            is Outline.Rounded -> shapePath.addRoundRect(outline.roundRect)
-            is Outline.Rectangle -> shapePath.addRect(outline.rect)
-        }
-
-        pathMeasure.setPath(shapePath, forceClosed = true)
-        val totalLength = pathMeasure.length
-        if (totalLength <= 0f) return@Canvas
-
-        val strokeStyle = Stroke(
+    val density = LocalDensity.current
+    val strokePx = with(density) { strokeWidth.toPx().coerceAtLeast(1f) }
+    val strokeStyle = remember(strokePx) {
+        Stroke(
             width = strokePx,
             cap = StrokeCap.Round,
             join = StrokeJoin.Round
         )
+    }
+    val drawCache = remember { ProgressRingDrawCache() }
+
+    Canvas(
+        modifier = modifier.graphicsLayer {
+            val activeProgress = progressProvider?.invoke() ?: progress
+            if (activeProgress > 0f) {
+                rotationZ = rotationDegreesProvider?.invoke() ?: rotationDegrees
+            }
+        }
+    ) {
+        val activeProgress = (progressProvider?.invoke() ?: progress).coerceIn(0f, 1f)
+        if (activeProgress <= 0f) return@Canvas
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+
+        val inset = strokePx * 0.5f
+        val outlineWidth = (size.width - strokePx).coerceAtLeast(1f)
+        val outlineHeight = (size.height - strokePx).coerceAtLeast(1f)
+
+        val cachedShape = getCachedExpressiveShapePath(
+            shapeIndex = shapeIndex,
+            widthPx = outlineWidth,
+            heightPx = outlineHeight
+        )
+        val totalLength = cachedShape.totalLength
+        if (totalLength <= 0f) return@Canvas
+
+        val shapePath = cachedShape.path
 
         translate(left = inset, top = inset) {
             drawPath(
@@ -75,17 +82,28 @@ fun ShapeProgressRing(
                 style = strokeStyle
             )
 
-            if (clampedProgress >= 0.999f) {
+            if (activeProgress >= 0.999f) {
                 drawPath(
                     path = shapePath,
                     color = strokeColor,
                     style = strokeStyle
                 )
             } else {
-                progressPath.reset()
+                val pathMeasure = drawCache.pathMeasure ?: PathMeasure().also {
+                    drawCache.pathMeasure = it
+                }
+                if (drawCache.boundPath !== shapePath) {
+                    pathMeasure.setPath(shapePath, forceClosed = true)
+                    drawCache.boundPath = shapePath
+                }
+
+                val progressPath = drawCache.progressPath ?: Path().also {
+                    drawCache.progressPath = it
+                }
+                progressPath.rewind()
                 val hasSegment = pathMeasure.getSegment(
                     startDistance = 0f,
-                    stopDistance = totalLength * clampedProgress,
+                    stopDistance = totalLength * activeProgress,
                     destination = progressPath,
                     startWithMoveTo = true
                 )

@@ -3,7 +3,6 @@ package com.madebykozo.driftlauncher.ui.home
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -53,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +86,7 @@ import com.madebykozo.driftlauncher.ui.theme.MonochromeColorFilter
 import kotlin.math.abs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -106,6 +107,14 @@ private const val HOLD_EXPAND_SCALE = 1.18f
 private const val EVADE_WARP_PULSE_MS = 240L
 private const val POSITION_REPORT_EPSILON_PX = 0.5f
 
+private class HomePositionTracker {
+    var lastReported: Map<String, Offset> = emptyMap()
+}
+
+private class HomeJobHolder {
+    var job: Job? = null
+}
+
 @Composable
 fun HomeScreen(
     physicsEngine: FloatingPhysicsEngine,
@@ -117,9 +126,9 @@ fun HomeScreen(
     monochromeIcons: Boolean,
     isFullScreen: Boolean,
     hideFloatingAppsForSearch: Boolean,
-    sharedRotationDegrees: Float,
+    sharedRotationDegreesProvider: () -> Float,
     haptics: HapticFeedbackController,
-    navBarState: NavBarDriftState,
+    navBarStateProvider: () -> NavBarDriftState,
     onNavBarMetricsChanged: (containerWidthPx: Float, searchWidthPx: Float, pillWidthPx: Float) -> Unit,
     onNavBarPressChanged: (Boolean) -> Unit,
     onTouchWarpChanged: (position: Offset?, intensity: Float) -> Unit,
@@ -137,10 +146,12 @@ fun HomeScreen(
     val visibleEssentialApps = remember(essentialApps) { essentialApps.take(MAX_ESSENTIAL_APPS) }
     val appPackages = remember(visibleHomeApps) { visibleHomeApps.map { it.packageName } }
 
-    var statesByPackage by remember(physicsEngine) {
+    // Never read statesByPackageState.value in composition; read strictly in graphicsLayer/pointer handlers.
+    val statesByPackageState = remember(physicsEngine) {
         mutableStateOf(physicsEngine.currentStates().associateBy { it.packageName })
     }
-    var lastReportedPositions by remember { mutableStateOf<Map<String, Offset>>(emptyMap()) }
+    val positionTracker = remember { HomePositionTracker() }
+    val evadePulseHolder = remember { HomeJobHolder() }
 
     LaunchedEffect(physicsEngine, isPhysicsPaused) {
         physicsEngine.setPaused(isPhysicsPaused)
@@ -150,7 +161,6 @@ fun HomeScreen(
     var hintTriggerId by remember { mutableLongStateOf(0L) }
     var revealedTitlePackage by remember { mutableStateOf<String?>(null) }
     var revealedTitleGeneration by remember { mutableLongStateOf(0L) }
-    var evadePulseJob by remember { mutableStateOf<Job?>(null) }
 
     val latestAggressiveness by rememberUpdatedState(aggressiveness)
     val latestUsageMap by rememberUpdatedState(usageMillisByPackage)
@@ -189,8 +199,8 @@ fun HomeScreen(
         if (hideFloatingAppsForSearch) {
             revealedTitlePackage = null
             hintMessage = null
-            evadePulseJob?.cancel()
-            evadePulseJob = null
+            evadePulseHolder.job?.cancel()
+            evadePulseHolder.job = null
         }
     }
 
@@ -202,39 +212,40 @@ fun HomeScreen(
                 y = state.currentY + iconHalfPx
             )
         }
-        val changed = next.size != lastReportedPositions.size ||
+        val prevMap = positionTracker.lastReported
+        val changed = next.size != prevMap.size ||
             next.any { (pkg, offset) ->
-                val prev = lastReportedPositions[pkg]
+                val prev = prevMap[pkg]
                 prev == null ||
                     abs(prev.x - offset.x) > POSITION_REPORT_EPSILON_PX ||
                     abs(prev.y - offset.y) > POSITION_REPORT_EPSILON_PX
             }
         if (changed) {
-            lastReportedPositions = next
+            positionTracker.lastReported = next
             latestOnHomeAppPositionsChanged(next)
         }
     }
 
     fun updateTouchWarp(position: Offset?, intensity: Float) {
-        evadePulseJob?.cancel()
-        evadePulseJob = null
+        evadePulseHolder.job?.cancel()
+        evadePulseHolder.job = null
         latestOnTouchWarpChanged(position, intensity)
     }
 
     fun pulseEvadeWarp(position: Offset) {
-        evadePulseJob?.cancel()
-        evadePulseJob = scope.launch {
+        evadePulseHolder.job?.cancel()
+        evadePulseHolder.job = scope.launch {
             latestOnTouchWarpChanged(position, 0.35f)
             delay(EVADE_WARP_PULSE_MS)
             latestOnTouchWarpChanged(null, 0f)
-            evadePulseJob = null
+            evadePulseHolder.job = null
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            evadePulseJob?.cancel()
-            evadePulseJob = null
+            evadePulseHolder.job?.cancel()
+            evadePulseHolder.job = null
             latestHaptics.cancelHold()
             latestOnTouchWarpChanged(null, 0f)
             latestOnNavBarPressChanged(false)
@@ -300,7 +311,7 @@ fun HomeScreen(
                     bounds = bounds
                 )
                 val nextMap = synced.associateBy { it.packageName }
-                statesByPackage = nextMap
+                statesByPackageState.value = nextMap
                 reportPositionsIfChanged(nextMap, bounds.iconSizePx * 0.5f)
             }
         }
@@ -309,7 +320,7 @@ fun HomeScreen(
         LaunchedEffect(physicsEngine, appPackages.isNotEmpty(), isPhysicsPaused) {
             if (isPhysicsPaused || appPackages.isEmpty()) {
                 val frozenMap = physicsEngine.currentStates().associateBy { it.packageName }
-                statesByPackage = frozenMap
+                statesByPackageState.value = frozenMap
                 if (latestBounds.iconSizePx > 0f && frozenMap.isNotEmpty()) {
                     reportPositionsIfChanged(frozenMap, latestBounds.iconSizePx * 0.5f)
                 }
@@ -335,7 +346,7 @@ fun HomeScreen(
                             isPaused = false
                         )
                         val nextMap = stepped.associateBy { it.packageName }
-                        statesByPackage = nextMap
+                        statesByPackageState.value = nextMap
                         reportPositionsIfChanged(nextMap, currentBounds.iconSizePx * 0.5f)
                     }
                 }
@@ -384,6 +395,9 @@ fun HomeScreen(
             } else {
                 visibleHomeApps.forEachIndexed { index, app ->
                     key(app.packageName) {
+                        val stateProvider = remember(app.packageName, statesByPackageState) {
+                            { statesByPackageState.value[app.packageName] }
+                        }
                         FloatingAppNode(
                             app = app,
                             shapeIndex = index,
@@ -393,8 +407,8 @@ fun HomeScreen(
                             haptics = haptics,
                             iconSizePx = iconSizePx,
                             ringPaddingPx = ringPaddingPx,
-                            stateProvider = { statesByPackage[app.packageName] },
-                            sharedRotationDegrees = sharedRotationDegrees,
+                            stateProvider = stateProvider,
+                            sharedRotationDegreesProvider = sharedRotationDegreesProvider,
                             onPointerTouch = { pointerX, pointerY ->
                                 val usageMs = latestUsageMap[app.packageName] ?: 0L
                                 val evaded = physicsEngine.onPointerTouch(
@@ -414,7 +428,7 @@ fun HomeScreen(
                                         isPaused = false
                                     )
                                     val nextMap = updated.associateBy { it.packageName }
-                                    statesByPackage = nextMap
+                                    statesByPackageState.value = nextMap
                                     reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
                                 }
                                 evaded
@@ -425,7 +439,7 @@ fun HomeScreen(
                                     held = held
                                 )
                                 val nextMap = updated.associateBy { it.packageName }
-                                statesByPackage = nextMap
+                                statesByPackageState.value = nextMap
                                 reportPositionsIfChanged(nextMap, latestBounds.iconSizePx * 0.5f)
                             },
                             onTouchWarpChanged = ::updateTouchWarp,
@@ -498,6 +512,7 @@ fun HomeScreen(
                     .navigationBarsPadding()
                     .padding(bottom = 16.dp)
                     .graphicsLayer {
+                        val navBarState = navBarStateProvider()
                         val targetX = if (navBarState.pillCenterX > 0f) {
                             navBarState.pillCenterX - pillWidthPx / 2f
                         } else {
@@ -521,7 +536,7 @@ private fun FloatingAppNode(
     iconSizePx: Float,
     ringPaddingPx: Float,
     stateProvider: () -> GridAppState?,
-    sharedRotationDegrees: Float,
+    sharedRotationDegreesProvider: () -> Float,
     onPointerTouch: (Float, Float) -> Boolean,
     onSetHeld: (Boolean) -> Unit,
     onTouchWarpChanged: (Offset?, Float) -> Unit,
@@ -535,23 +550,35 @@ private fun FloatingAppNode(
     val shakeAmplitudePx = with(density) { 6.dp.toPx() }
 
     var isHeld by remember { mutableStateOf(false) }
-    var holdProgress by remember { mutableFloatStateOf(0f) }
-    var lastObservedShakeTrigger by remember { mutableLongStateOf(0L) }
+    // Never read holdProgressState.floatValue in composition; read strictly in ShapeProgressRing draw phase.
+    val holdProgressState = remember { mutableFloatStateOf(0f) }
+    val holdProgressProvider = remember(holdProgressState) { { holdProgressState.floatValue } }
 
-    val holdScale by animateFloatAsState(
-        targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 165f),
-        label = "floating_hold_scale"
-    )
+    val holdScaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isHeld) {
+        holdScaleAnim.animateTo(
+            targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 165f)
+        )
+    }
 
-    val titleAlpha by animateFloatAsState(
-        targetValue = if (isTitleVisible) 1f else 0f,
-        animationSpec = tween(
-            durationMillis = if (isTitleVisible) 180 else 320,
-            easing = FastOutSlowInEasing
-        ),
-        label = "floating_title_alpha"
-    )
+    var showTitleNode by remember { mutableStateOf(isTitleVisible) }
+    val titleAlphaAnim = remember { Animatable(if (isTitleVisible) 1f else 0f) }
+    LaunchedEffect(isTitleVisible) {
+        if (isTitleVisible) {
+            showTitleNode = true
+            titleAlphaAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
+            )
+        } else {
+            titleAlphaAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)
+            )
+            showTitleNode = false
+        }
+    }
 
     val latestStateProvider by rememberUpdatedState(stateProvider)
     val latestHaptics by rememberUpdatedState(haptics)
@@ -581,19 +608,24 @@ private fun FloatingAppNode(
         }
     }
 
-    val currentShakeTrigger = stateProvider()?.shakeTrigger ?: 0L
-    LaunchedEffect(currentShakeTrigger) {
-        if (currentShakeTrigger > lastObservedShakeTrigger && lastObservedShakeTrigger > 0L) {
-            triggerShake()
-        }
-        lastObservedShakeTrigger = currentShakeTrigger
+    // Observe shakeTrigger off-composition via snapshotFlow so floating glide frames never recompose FloatingAppNode.
+    LaunchedEffect(app.packageName) {
+        var lastObservedShakeTrigger = 0L
+        snapshotFlow { latestStateProvider()?.shakeTrigger ?: 0L }
+            .distinctUntilChanged()
+            .collect { currentShakeTrigger ->
+                if (currentShakeTrigger > lastObservedShakeTrigger && lastObservedShakeTrigger > 0L) {
+                    triggerShake()
+                }
+                lastObservedShakeTrigger = currentShakeTrigger
+            }
     }
 
     DisposableEffect(app.packageName) {
         onDispose {
-            if (isHeld || holdProgress > 0f) {
+            if (isHeld || holdProgressState.floatValue > 0f) {
                 isHeld = false
-                holdProgress = 0f
+                holdProgressState.floatValue = 0f
                 latestHaptics.cancelHold()
                 latestOnSetHeld(false)
                 latestOnTouchWarpChanged(null, 0f)
@@ -649,7 +681,7 @@ private fun FloatingAppNode(
                         // Did not evade: hold stationary, expand calmly, fill ShapeProgressRing & warp grid.
                         latestOnSetHeld(true)
                         isHeld = true
-                        holdProgress = 0f
+                        holdProgressState.floatValue = 0f
                         latestOnTouchWarpChanged(iconCenterOffset, 0.35f)
 
                         var completed = false
@@ -665,7 +697,7 @@ private fun FloatingAppNode(
                                         .coerceIn(0f, 1f)
                                 }
                                 if (releasedOrCancelled) break
-                                holdProgress = progress
+                                holdProgressState.floatValue = progress
                                 latestOnTouchWarpChanged(
                                     iconCenterOffset,
                                     0.35f + 0.65f * progress
@@ -675,7 +707,7 @@ private fun FloatingAppNode(
                                     latestHaptics.onHoldComplete()
                                     latestOnTouchWarpChanged(null, 0f)
                                     isHeld = false
-                                    holdProgress = 0f
+                                    holdProgressState.floatValue = 0f
                                     latestOnSetHeld(false)
                                     latestOnHoldLaunch()
                                     break
@@ -703,7 +735,7 @@ private fun FloatingAppNode(
                             rampJob.cancel()
                             if (!completed) {
                                 isHeld = false
-                                holdProgress = 0f
+                                holdProgressState.floatValue = 0f
                                 latestHaptics.cancelHold()
                                 latestOnTouchWarpChanged(null, 0f)
                                 latestOnSetHeld(false)
@@ -720,8 +752,9 @@ private fun FloatingAppNode(
                     contentDescription = "${app.label}, hold to open"
                 }
                 .graphicsLayer {
-                    scaleX = holdScale
-                    scaleY = holdScale
+                    val scale = holdScaleAnim.value
+                    scaleX = scale
+                    scaleY = scale
                 }
         ) {
             FloatingRotatingShapeContent(
@@ -730,13 +763,12 @@ private fun FloatingAppNode(
                 label = app.label,
                 shapeIndex = shapeIndex,
                 monochromeIcons = monochromeIcons,
-                isHeld = isHeld,
-                holdProgress = holdProgress,
-                sharedRotationDegrees = sharedRotationDegrees
+                holdProgressProvider = holdProgressProvider,
+                sharedRotationDegreesProvider = sharedRotationDegreesProvider
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
-        if (titleAlpha > 0.001f) {
+        if (showTitleNode) {
             Text(
                 text = app.label,
                 style = MaterialTheme.typography.labelSmall,
@@ -747,7 +779,7 @@ private fun FloatingAppNode(
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { alpha = titleAlpha }
+                    .graphicsLayer { alpha = titleAlphaAnim.value }
             )
         }
     }
@@ -760,32 +792,33 @@ private fun BoxScope.FloatingRotatingShapeContent(
     label: String,
     shapeIndex: Int,
     monochromeIcons: Boolean,
-    isHeld: Boolean,
-    holdProgress: Float,
-    sharedRotationDegrees: Float
+    holdProgressProvider: () -> Float,
+    sharedRotationDegreesProvider: () -> Float
 ) {
-    val rotationDeg = computeSharedPackageRotationDegrees(
-        packageName = packageName,
-        sharedRotationDegrees = sharedRotationDegrees
-    )
+    val rotationDegreesProvider = remember(packageName, sharedRotationDegreesProvider) {
+        {
+            computeSharedPackageRotationDegrees(
+                packageName = packageName,
+                sharedRotationDegrees = sharedRotationDegreesProvider()
+            )
+        }
+    }
     ExpressiveAppIcon(
         icon = icon,
         label = label,
         shapeIndex = shapeIndex,
         size = FLOATING_ICON_SIZE,
         iconSize = FLOATING_INNER_ICON_SIZE,
-        shapeRotationDegrees = rotationDeg,
+        shapeRotationDegreesProvider = rotationDegreesProvider,
         monochrome = monochromeIcons
     )
-    if (isHeld || holdProgress > 0f) {
-        ShapeProgressRing(
-            shapeIndex = shapeIndex,
-            progress = holdProgress,
-            strokeWidth = 4.dp,
-            rotationDegrees = rotationDeg,
-            modifier = Modifier.matchParentSize()
-        )
-    }
+    ShapeProgressRing(
+        shapeIndex = shapeIndex,
+        progressProvider = holdProgressProvider,
+        strokeWidth = 4.dp,
+        rotationDegreesProvider = rotationDegreesProvider,
+        modifier = Modifier.matchParentSize()
+    )
 }
 
 private fun computeSharedPackageRotationDegrees(

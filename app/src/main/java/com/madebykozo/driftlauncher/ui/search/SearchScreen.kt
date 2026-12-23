@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -59,10 +60,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -70,9 +73,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -89,7 +94,10 @@ import com.madebykozo.driftlauncher.model.SearchMode
 import com.madebykozo.driftlauncher.ui.components.ShapeProgressRing
 import com.madebykozo.driftlauncher.ui.theme.ExpressiveAppIcon
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -136,7 +144,7 @@ fun SearchScreen(
     cachedImeHeightPx: Int,
     monochromeIcons: Boolean,
     isSearchRiseSettled: Boolean,
-    sharedRotationDegrees: Float,
+    sharedRotationDegreesProvider: () -> Float,
     haptics: HapticFeedbackController,
     getAppIcon: (String) -> ImageBitmap?,
     isAppUninstallable: (String) -> Boolean,
@@ -150,13 +158,16 @@ fun SearchScreen(
     val context = LocalContext.current
     val ownPackageName = context.packageName
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     val maxRadiusPx = with(density) { SearchWavyMotion.MAX_RADIUS_DP.dp.toPx() }
     val latestHaptics by rememberUpdatedState(haptics)
+    val latestIsAppUninstallable by rememberUpdatedState(isAppUninstallable)
     val latestOnTouchWarpChanged by rememberUpdatedState(onTouchWarpChanged)
     val latestOnSearchCloseAnimationFinished by rememberUpdatedState(onSearchCloseAnimationFinished)
 
     val isUninstallMode = searchMode == SearchMode.UNINSTALL
-    val isDarkSurface = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val scrimColor = MaterialTheme.colorScheme.background
+    val isDarkSurface = scrimColor.luminance() < 0.5f
     val iconContainerColor by animateColorAsState(
         targetValue = if (isUninstallMode) {
             if (isDarkSurface) UNINSTALL_CONTAINER_DARK else UNINSTALL_CONTAINER_LIGHT
@@ -171,19 +182,23 @@ fun SearchScreen(
     val capturedHomePositions = remember { homeAppPositions.toMap() }
     val latestHomeAppPositions by rememberUpdatedState(homeAppPositions)
     val transitionProgress = remember { Animatable(0f) }
+    val transitionProgressProvider = remember(transitionProgress) { { transitionProgress.value } }
     var isOpenSettled by remember { mutableStateOf(false) }
 
-    val wavyActivation by animateFloatAsState(
+    // Never read wavyActivationState.value in composition; read strictly in SearchAppItem graphicsLayer.
+    val wavyActivationState = animateFloatAsState(
         targetValue = if (isSearchOpen && isSearchRiseSettled) 1f else 0f,
         animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
         label = "search_wavy_activation"
     )
+    val wavyActivationProvider = remember(wavyActivationState) { { wavyActivationState.value } }
 
     val trimmedQuery = searchQuery.trim()
     val homePackageSet = remember(homePackages) { homePackages.toSet() }
     val appsByPackage = remember(allApps) { allApps.associateBy { it.packageName } }
     val homeIndexByPackage = remember(homePackages, appsByPackage) {
         homePackages
+            .asSequence()
             .mapNotNull { pkg -> appsByPackage[pkg] }
             .take(MAX_HOME_APPS)
             .withIndex()
@@ -191,32 +206,30 @@ fun SearchScreen(
     }
 
     // Normal mode: empty query shows Main screen apps (up to 6); non-empty query searches all installed + Home apps.
-    // Uninstall mode: excludes launcher's own package and filters strictly to uninstallable apps.
+    // Uninstall mode: excludes launcher's own package and filters strictly to uninstallable apps (O(1) cached lookup).
     val displayedEntries = remember(
         allApps,
-        appsByPackage,
         homePackages,
-        homePackageSet,
-        homeIndexByPackage,
         trimmedQuery,
-        searchMode,
-        ownPackageName,
-        isAppUninstallable
+        searchMode
     ) {
         val isEligible: (AppInfo) -> Boolean = if (searchMode == SearchMode.UNINSTALL) {
-            { app -> app.packageName != ownPackageName && isAppUninstallable(app.packageName) }
+            { app -> app.packageName != ownPackageName && latestIsAppUninstallable(app.packageName) }
         } else {
             { true }
         }
 
         if (trimmedQuery.isEmpty()) {
             val homeMatches = homePackages
+                .asSequence()
                 .mapNotNull { pkg -> appsByPackage[pkg] }
                 .filter(isEligible)
                 .take(MAX_HOME_APPS)
+                .toList()
 
             if (searchMode == SearchMode.UNINSTALL && homeMatches.isEmpty()) {
                 allApps
+                    .asSequence()
                     .filter(isEligible)
                     .take(MAX_HOME_APPS)
                     .mapIndexed { index, app ->
@@ -226,6 +239,7 @@ fun SearchScreen(
                             isPinnedToHome = app.packageName in homePackageSet
                         )
                     }
+                    .toList()
             } else {
                 homeMatches.mapIndexed { index, app ->
                     SearchDisplayEntry(
@@ -256,7 +270,10 @@ fun SearchScreen(
                 }
             }
 
-            val combined = pinnedMatches + otherMatches
+            val combined = ArrayList<AppInfo>(pinnedMatches.size + otherMatches.size).apply {
+                addAll(pinnedMatches)
+                addAll(otherMatches)
+            }
             combined.mapIndexed { index, app ->
                 val pinned = app.packageName in homePackageSet
                 val resolvedShapeIndex = homeIndexByPackage[app.packageName] ?: index
@@ -280,14 +297,15 @@ fun SearchScreen(
         }
     }
 
-    // Continuous local clock used strictly for SearchWavyMotion (never for outer shape rotation).
-    var timeSeconds by remember { mutableFloatStateOf(0f) }
+    // Continuous local clock used strictly for SearchWavyMotion (never read in composition, never for outer shape rotation).
+    val timeSecondsState = remember { mutableFloatStateOf(0f) }
+    val timeSecondsProvider = remember(timeSecondsState) { { timeSecondsState.floatValue } }
     LaunchedEffect(Unit) {
         var startNanos = 0L
         while (isActive) {
             withFrameNanos { frameNanos ->
                 if (startNanos == 0L) startNanos = frameNanos
-                timeSeconds = (frameNanos - startNanos) / 1_000_000_000f
+                timeSecondsState.floatValue = (frameNanos - startNanos) / 1_000_000_000f
             }
         }
     }
@@ -323,37 +341,14 @@ fun SearchScreen(
     val topSafeInsets = WindowInsets.statusBars
         .union(WindowInsets.displayCutout)
         .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+    val imeInsets = WindowInsets.ime
 
     BoxWithConstraints(
         modifier = modifier.fillMaxSize()
     ) {
         val maxHeightPx = with(density) { maxHeight.toPx() }
         val navBarBottomPx = WindowInsets.navigationBars.getBottom(density).toFloat()
-        val liveImeBottomPx = WindowInsets.ime.getBottom(density)
         val imeOpenThresholdPx = navBarBottomPx + with(density) { 80.dp.toPx() }
-        val isRealImeVisible = liveImeBottomPx > imeOpenThresholdPx
-
-        var hasRealImeShownDuringSession by remember { mutableStateOf(false) }
-        var hasRealImeSettled by remember { mutableStateOf(false) }
-
-        LaunchedEffect(isSearchOpen, isRealImeVisible) {
-            if (!isSearchOpen) {
-                hasRealImeShownDuringSession = false
-                hasRealImeSettled = false
-            } else if (isRealImeVisible) {
-                hasRealImeShownDuringSession = true
-            } else {
-                hasRealImeSettled = false
-            }
-        }
-
-        LaunchedEffect(isSearchOpen, isRealImeVisible, liveImeBottomPx) {
-            if (isSearchOpen && isRealImeVisible) {
-                hasRealImeSettled = false
-                delay(IME_SETTLE_DEBOUNCE_MS)
-                hasRealImeSettled = true
-            }
-        }
 
         // Pixel-accurate bottom clearance matching MorphingActionBar (same 0.62f clamp & <= 2px deadband)
         // so the centered cluster targets its exact final Y on frame 1 with zero post-keyboard micro-nudge.
@@ -366,58 +361,101 @@ fun SearchScreen(
         ).coerceIn(navBarBottomPx, maxImeHeightPx)
 
         val reconciledImeAnim = remember { Animatable(predictedImePx) }
-        var activeTargetImePx by remember { mutableFloatStateOf(predictedImePx) }
 
-        val clampedLiveImePx = liveImeBottomPx.toFloat().coerceIn(navBarBottomPx, maxImeHeightPx)
+        val latestDensity by rememberUpdatedState(density)
+        val latestNavBarBottomPx by rememberUpdatedState(navBarBottomPx)
+        val latestImeOpenThresholdPx by rememberUpdatedState(imeOpenThresholdPx)
+        val latestMaxImeHeightPx by rememberUpdatedState(maxImeHeightPx)
+        val latestPredictedImePx by rememberUpdatedState(predictedImePx)
 
-        LaunchedEffect(
-            isSearchOpen,
-            isRealImeVisible,
-            hasRealImeShownDuringSession,
-            hasRealImeSettled,
-            clampedLiveImePx,
-            predictedImePx,
-            navBarBottomPx
-        ) {
+        // Observe WindowInsets.ime strictly off-composition via snapshotFlow so IME animation frames
+        // never recompose SearchScreen.
+        LaunchedEffect(isSearchOpen) {
             if (!isSearchOpen) return@LaunchedEffect
 
-            val candidateTargetPx = when {
-                isRealImeVisible -> {
-                    if (hasRealImeSettled) {
-                        clampedLiveImePx
-                    } else if (clampedLiveImePx > activeTargetImePx + IME_DEADBAND_PX) {
-                        clampedLiveImePx
-                    } else {
-                        activeTargetImePx
+            var hasRealImeShownDuringSession = false
+            var hasRealImeSettled = false
+            var lastLiveImeBottomPx = -1
+            var activeTargetImePx = if (transitionProgress.value <= 0.001f) {
+                latestPredictedImePx
+            } else {
+                reconciledImeAnim.value
+            }
+            var settleJob: Job? = null
+            var animateJob: Job? = null
+
+            fun reconcileTarget(liveImeBottomPx: Int) {
+                val currentNavBarBottomPx = latestNavBarBottomPx
+                val currentMaxImeHeightPx = latestMaxImeHeightPx
+                val currentPredictedImePx = latestPredictedImePx
+                val isRealImeVisible = liveImeBottomPx > latestImeOpenThresholdPx
+                val clampedLiveImePx = liveImeBottomPx.toFloat()
+                    .coerceIn(currentNavBarBottomPx, currentMaxImeHeightPx)
+
+                val candidateTargetPx = when {
+                    isRealImeVisible -> {
+                        if (hasRealImeSettled) {
+                            clampedLiveImePx
+                        } else if (clampedLiveImePx > activeTargetImePx + IME_DEADBAND_PX) {
+                            clampedLiveImePx
+                        } else {
+                            activeTargetImePx
+                        }
+                    }
+                    hasRealImeShownDuringSession -> currentNavBarBottomPx
+                    else -> currentPredictedImePx
+                }
+
+                if (abs(candidateTargetPx - activeTargetImePx) > IME_DEADBAND_PX) {
+                    activeTargetImePx = candidateTargetPx
+                    if (abs(reconciledImeAnim.value - activeTargetImePx) > 0.5f) {
+                        animateJob?.cancel()
+                        animateJob = launch {
+                            reconciledImeAnim.animateTo(
+                                targetValue = activeTargetImePx,
+                                animationSpec = tween(
+                                    durationMillis = IME_RECONCILE_DURATION_MS,
+                                    easing = FastOutSlowInEasing
+                                )
+                            )
+                        }
                     }
                 }
-                hasRealImeShownDuringSession -> navBarBottomPx
-                else -> predictedImePx
             }
 
-            if (abs(candidateTargetPx - activeTargetImePx) > IME_DEADBAND_PX) {
-                activeTargetImePx = candidateTargetPx
-            }
-        }
-
-        LaunchedEffect(isSearchOpen, activeTargetImePx) {
-            if (isSearchOpen && abs(reconciledImeAnim.value - activeTargetImePx) > 0.5f) {
-                reconciledImeAnim.animateTo(
-                    targetValue = activeTargetImePx,
-                    animationSpec = tween(
-                        durationMillis = IME_RECONCILE_DURATION_MS,
-                        easing = FastOutSlowInEasing
-                    )
-                )
-            }
+            snapshotFlow { imeInsets.getBottom(latestDensity) }
+                .distinctUntilChanged()
+                .collect { liveImeBottomPx ->
+                    val liveHeightChanged = liveImeBottomPx != lastLiveImeBottomPx
+                    lastLiveImeBottomPx = liveImeBottomPx
+                    val isRealImeVisible = liveImeBottomPx > latestImeOpenThresholdPx
+                    if (isRealImeVisible) {
+                        hasRealImeShownDuringSession = true
+                        if (liveHeightChanged) {
+                            hasRealImeSettled = false
+                            settleJob?.cancel()
+                            reconcileTarget(liveImeBottomPx)
+                            settleJob = launch {
+                                delay(IME_SETTLE_DEBOUNCE_MS)
+                                hasRealImeSettled = true
+                                reconcileTarget(liveImeBottomPx)
+                            }
+                        } else {
+                            reconcileTarget(liveImeBottomPx)
+                        }
+                    } else {
+                        settleJob?.cancel()
+                        hasRealImeSettled = false
+                        reconcileTarget(liveImeBottomPx)
+                    }
+                }
         }
 
         LaunchedEffect(isSearchOpen) {
             if (isSearchOpen) {
                 isOpenSettled = false
                 if (transitionProgress.value <= 0.001f) {
-                    activeTargetImePx = predictedImePx
-                    reconciledImeAnim.snapTo(predictedImePx)
+                    reconciledImeAnim.snapTo(latestPredictedImePx)
                 }
                 transitionProgress.animateTo(
                     targetValue = 1f,
@@ -444,36 +482,73 @@ fun SearchScreen(
         }
 
         val searchBarClearancePx = with(density) { SEARCH_BAR_CLEARANCE.toPx() }
-        val effectiveSearchBottomPx = maxOf(reconciledImeAnim.value, navBarBottomPx) + searchBarClearancePx
-        val effectiveSearchBottomDp = with(density) { effectiveSearchBottomPx.toDp() }
+        val topClearancePx = topSafeInsets.getTop(density).toFloat() +
+            with(density) { TOP_PILL_CLEARANCE.toPx() }
+        val compactThresholdPx = with(density) { 252.dp.toPx() }
+        val horizontalSafeInsetDp = with(density) {
+            (topSafeInsets.getLeft(density, layoutDirection) +
+                topSafeInsets.getRight(density, layoutDirection)).toDp()
+        }
+        val contentMaxWidth = (maxWidth - horizontalSafeInsetDp - 24.dp).coerceAtLeast(0.dp)
+        val itemWidth = ((contentMaxWidth - 20.dp) / CLUSTER_COLUMNS).coerceIn(88.dp, SEARCH_ITEM_WIDTH)
+        val shapeSize = (itemWidth - 8.dp).coerceIn(84.dp, SEARCH_ICON_SIZE)
+        val iconBoxSize = (shapeSize + 6.dp).coerceAtMost(itemWidth)
 
-        // Smoothly fading dim scrim synchronized with open/close glide progress.
+        // Boolean derivedStateOf ensures IME animation frames only notify if crossing compact height threshold.
+        val isCompactHeight by remember(
+            maxHeightPx,
+            topClearancePx,
+            navBarBottomPx,
+            searchBarClearancePx,
+            compactThresholdPx
+        ) {
+            derivedStateOf {
+                val effectiveBottomPx = maxOf(reconciledImeAnim.value, navBarBottomPx) + searchBarClearancePx
+                (maxHeightPx - topClearancePx - effectiveBottomPx) < compactThresholdPx
+            }
+        }
+
+        // Smoothly fading dim scrim synchronized with open/close glide progress strictly in the draw phase.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = transitionProgress.value.coerceIn(0f, 1f) }
-                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.65f))
+                .drawBehind {
+                    val alpha = 0.65f * transitionProgress.value.coerceIn(0f, 1f)
+                    if (alpha > 0.0001f) {
+                        drawRect(scrimColor.copy(alpha = alpha))
+                    }
+                }
         )
 
         // Content anchored directly above the narrower search bar (using predicted/reconciled IME height),
-        // while respecting top cutout + TopLeftMorphPill clearance.
-        BoxWithConstraints(
+        // while respecting top cutout + TopLeftMorphPill clearance. reconciledImeAnim.value is deferred
+        // into the layout phase so IME animation frames trigger zero recompositions.
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(topSafeInsets)
                 .padding(
                     top = TOP_PILL_CLEARANCE,
-                    bottom = effectiveSearchBottomDp,
                     start = 12.dp,
                     end = 12.dp
-                ),
+                )
+                .layout { measurable, constraints ->
+                    val bottomPadPx = (
+                        maxOf(reconciledImeAnim.value, navBarBottomPx) + searchBarClearancePx
+                    ).roundToInt().coerceIn(0, constraints.maxHeight)
+                    val childMaxHeight = (constraints.maxHeight - bottomPadPx).coerceAtLeast(0)
+                    val childMinHeight = constraints.minHeight.coerceAtMost(childMaxHeight)
+                    val childConstraints = constraints.copy(
+                        minHeight = childMinHeight,
+                        maxHeight = childMaxHeight
+                    )
+                    val placeable = measurable.measure(childConstraints)
+                    layout(constraints.maxWidth, constraints.maxHeight) {
+                        placeable.placeRelative(0, 0)
+                    }
+                },
             contentAlignment = Alignment.BottomCenter
         ) {
-            val availableHeight = maxHeight
-            val itemWidth = ((maxWidth - 20.dp) / CLUSTER_COLUMNS).coerceIn(88.dp, SEARCH_ITEM_WIDTH)
-            val shapeSize = (itemWidth - 8.dp).coerceIn(84.dp, SEARCH_ICON_SIZE)
-            val iconBoxSize = (shapeSize + 6.dp).coerceAtMost(itemWidth)
-
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -508,7 +583,7 @@ fun SearchScreen(
                     // Centered 3-column cluster gliding from & back to exact Home coordinates when pinned.
                     // Kept unclipped during open/close glide so icons travel smoothly across the entire screen.
                     if (displayedRows.isNotEmpty()) {
-                        val needsCompactScroll = availableHeight < 252.dp && isOpenSettled
+                        val needsCompactScroll = isOpenSettled && isCompactHeight
                         val clusterModifier = if (needsCompactScroll) {
                             Modifier
                                 .fillMaxWidth()
@@ -534,11 +609,19 @@ fun SearchScreen(
                                 ) {
                                     rowEntries.forEach { entry ->
                                         key(entry.app.packageName) {
-                                            val homeCenter = if (entry.isPinnedToHome) {
-                                                capturedHomePositions[entry.app.packageName]
-                                                    ?: latestHomeAppPositions[entry.app.packageName]
-                                            } else {
-                                                null
+                                            val homeCenterProvider = remember(
+                                                entry.app.packageName,
+                                                entry.isPinnedToHome,
+                                                capturedHomePositions
+                                            ) {
+                                                {
+                                                    if (entry.isPinnedToHome) {
+                                                        capturedHomePositions[entry.app.packageName]
+                                                            ?: latestHomeAppPositions[entry.app.packageName]
+                                                    } else {
+                                                        null
+                                                    }
+                                                }
                                             }
                                             SearchAppItem(
                                                 app = entry.app,
@@ -549,17 +632,17 @@ fun SearchScreen(
                                                 searchMode = searchMode,
                                                 containerColor = iconContainerColor,
                                                 monochromeIcons = monochromeIcons,
-                                                sharedRotationDegrees = sharedRotationDegrees,
+                                                sharedRotationDegreesProvider = sharedRotationDegreesProvider,
                                                 haptics = haptics,
                                                 icon = getAppIcon(entry.app.packageName),
                                                 itemWidth = itemWidth,
                                                 shapeSize = shapeSize,
                                                 iconBoxSize = iconBoxSize,
                                                 maxRadiusPx = maxRadiusPx,
-                                                homeCenter = homeCenter,
-                                                transitionProgressProvider = { transitionProgress.value },
-                                                wavyActivationProvider = { wavyActivation },
-                                                timeSecondsProvider = { timeSeconds },
+                                                homeCenterProvider = homeCenterProvider,
+                                                transitionProgressProvider = transitionProgressProvider,
+                                                wavyActivationProvider = wavyActivationProvider,
+                                                timeSecondsProvider = timeSecondsProvider,
                                                 onTouchWarpChanged = latestOnTouchWarpChanged,
                                                 onTap = {
                                                     if (isUninstallMode) {
@@ -638,11 +721,19 @@ fun SearchScreen(
                             ) {
                                 rowEntries.forEach { entry ->
                                     key(entry.app.packageName) {
-                                        val homeCenter = if (entry.isPinnedToHome) {
-                                            capturedHomePositions[entry.app.packageName]
-                                                ?: latestHomeAppPositions[entry.app.packageName]
-                                        } else {
-                                            null
+                                        val homeCenterProvider = remember(
+                                            entry.app.packageName,
+                                            entry.isPinnedToHome,
+                                            capturedHomePositions
+                                        ) {
+                                            {
+                                                if (entry.isPinnedToHome) {
+                                                    capturedHomePositions[entry.app.packageName]
+                                                        ?: latestHomeAppPositions[entry.app.packageName]
+                                                } else {
+                                                    null
+                                                }
+                                            }
                                         }
                                         SearchAppItem(
                                             app = entry.app,
@@ -653,17 +744,17 @@ fun SearchScreen(
                                             searchMode = searchMode,
                                             containerColor = iconContainerColor,
                                             monochromeIcons = monochromeIcons,
-                                            sharedRotationDegrees = sharedRotationDegrees,
+                                            sharedRotationDegreesProvider = sharedRotationDegreesProvider,
                                             haptics = haptics,
                                             icon = getAppIcon(entry.app.packageName),
                                             itemWidth = itemWidth,
                                             shapeSize = shapeSize,
                                             iconBoxSize = iconBoxSize,
                                             maxRadiusPx = maxRadiusPx,
-                                            homeCenter = homeCenter,
-                                            transitionProgressProvider = { transitionProgress.value },
-                                            wavyActivationProvider = { wavyActivation },
-                                            timeSecondsProvider = { timeSeconds },
+                                            homeCenterProvider = homeCenterProvider,
+                                            transitionProgressProvider = transitionProgressProvider,
+                                            wavyActivationProvider = wavyActivationProvider,
+                                            timeSecondsProvider = timeSecondsProvider,
                                             onTouchWarpChanged = latestOnTouchWarpChanged,
                                             onTap = {
                                                 if (isUninstallMode) {
@@ -716,14 +807,14 @@ private fun SearchAppItem(
     searchMode: SearchMode,
     containerColor: Color,
     monochromeIcons: Boolean,
-    sharedRotationDegrees: Float,
+    sharedRotationDegreesProvider: () -> Float,
     haptics: HapticFeedbackController,
     icon: ImageBitmap?,
     itemWidth: Dp,
     shapeSize: Dp,
     iconBoxSize: Dp,
     maxRadiusPx: Float,
-    homeCenter: Offset?,
+    homeCenterProvider: () -> Offset?,
     transitionProgressProvider: () -> Float,
     wavyActivationProvider: () -> Float,
     timeSecondsProvider: () -> Float,
@@ -739,15 +830,20 @@ private fun SearchAppItem(
     val topPaddingPx = with(density) { SEARCH_ITEM_VERTICAL_PADDING.toPx() }
 
     // Measured on the outer non-translating Box so graphicsLayer glide never creates a layout feedback loop.
-    var targetIconCenterInRoot by remember(app.packageName) { mutableStateOf<Offset?>(null) }
+    // Never read targetIconCenterInRootState.value in composition.
+    val targetIconCenterInRootState = remember(app.packageName) { mutableStateOf<Offset?>(null) }
     var isHeld by remember { mutableStateOf(false) }
-    var holdProgress by remember { mutableFloatStateOf(0f) }
+    // Never read holdProgressState.floatValue in composition; read strictly in graphicsLayer/ShapeProgressRing.
+    val holdProgressState = remember { mutableFloatStateOf(0f) }
+    val holdProgressProvider = remember(holdProgressState) { { holdProgressState.floatValue } }
 
-    val holdScale by animateFloatAsState(
-        targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = 165f),
-        label = "search_hold_scale"
-    )
+    val pressScaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(isHeld) {
+        pressScaleAnim.animateTo(
+            targetValue = if (isHeld) HOLD_EXPAND_SCALE else 1f,
+            animationSpec = spring(dampingRatio = 0.86f, stiffness = 165f)
+        )
+    }
 
     val latestIsSearchOpen by rememberUpdatedState(isSearchOpen)
     val latestHaptics by rememberUpdatedState(haptics)
@@ -756,9 +852,9 @@ private fun SearchAppItem(
     val latestOnHoldToggleComplete by rememberUpdatedState(onHoldToggleComplete)
 
     LaunchedEffect(searchMode) {
-        if (searchMode == SearchMode.UNINSTALL && (isHeld || holdProgress > 0f)) {
+        if (searchMode == SearchMode.UNINSTALL && (isHeld || holdProgressState.floatValue > 0f)) {
             isHeld = false
-            holdProgress = 0f
+            holdProgressState.floatValue = 0f
             latestHaptics.cancelHold()
             latestOnTouchWarpChanged(null, 0f)
         }
@@ -766,9 +862,9 @@ private fun SearchAppItem(
 
     DisposableEffect(app.packageName) {
         onDispose {
-            if (isHeld || holdProgress > 0f) {
+            if (isHeld || holdProgressState.floatValue > 0f) {
                 isHeld = false
-                holdProgress = 0f
+                holdProgressState.floatValue = 0f
                 latestHaptics.cancelHold()
                 latestOnTouchWarpChanged(null, 0f)
             }
@@ -782,7 +878,7 @@ private fun SearchAppItem(
             .width(itemWidth)
             .onGloballyPositioned { coords ->
                 val bounds = coords.boundsInRoot()
-                targetIconCenterInRoot = Offset(
+                targetIconCenterInRootState.value = Offset(
                     x = bounds.left + bounds.width * 0.5f,
                     y = bounds.top + topPaddingPx + iconBoxSizePx * 0.5f
                 )
@@ -795,7 +891,8 @@ private fun SearchAppItem(
                 .graphicsLayer {
                     val progress = transitionProgressProvider().coerceIn(0f, 1f)
                     val remaining = 1f - progress
-                    val target = targetIconCenterInRoot
+                    val homeCenter = homeCenterProvider()
+                    val target = targetIconCenterInRootState.value
                     if (homeCenter != null && remaining > 0.0001f) {
                         if (target != null) {
                             translationX = (homeCenter.x - target.x) * remaining
@@ -861,8 +958,8 @@ private fun SearchAppItem(
                             if (releasedOrCancelled || !latestIsSearchOpen) return@launch
 
                             isHeld = true
-                            holdProgress = 0f
-                            targetIconCenterInRoot?.let { center ->
+                            holdProgressState.floatValue = 0f
+                            targetIconCenterInRootState.value?.let { center ->
                                 latestOnTouchWarpChanged(center, 0.35f)
                             }
 
@@ -876,8 +973,8 @@ private fun SearchAppItem(
                                         .coerceIn(0f, 1f)
                                 }
                                 if (releasedOrCancelled || !latestIsSearchOpen) break
-                                holdProgress = progress
-                                targetIconCenterInRoot?.let { center ->
+                                holdProgressState.floatValue = progress
+                                targetIconCenterInRootState.value?.let { center ->
                                     latestOnTouchWarpChanged(center, 0.35f + 0.65f * progress)
                                 }
                                 if (progress >= 1f) {
@@ -885,7 +982,7 @@ private fun SearchAppItem(
                                     latestHaptics.onHoldComplete()
                                     latestOnTouchWarpChanged(null, 0f)
                                     isHeld = false
-                                    holdProgress = 0f
+                                    holdProgressState.floatValue = 0f
                                     latestOnHoldToggleComplete()
                                     break
                                 } else {
@@ -920,9 +1017,9 @@ private fun SearchAppItem(
                             releasedOrCancelled = true
                             rampJob.cancel()
                             if (!completed) {
-                                val wasEngagedHold = isHeld || holdProgress > 0f
+                                val wasEngagedHold = isHeld || holdProgressState.floatValue > 0f
                                 isHeld = false
-                                holdProgress = 0f
+                                holdProgressState.floatValue = 0f
                                 if (wasEngagedHold) {
                                     latestHaptics.cancelHold()
                                     latestOnTouchWarpChanged(null, 0f)
@@ -950,19 +1047,26 @@ private fun SearchAppItem(
                 modifier = Modifier
                     .size(iconBoxSize)
                     .graphicsLayer {
-                        val wavy = SearchWavyMotion.computeOffset(
-                            index = shapeIndex,
-                            timeSeconds = timeSecondsProvider(),
-                            maxRadiusPx = maxRadiusPx,
-                            seed = seed
-                        )
+                        val holdProg = holdProgressState.floatValue
                         val motionScale = transitionProgressProvider().coerceIn(0f, 1f) *
                             wavyActivationProvider().coerceIn(0f, 1f) *
-                            (1f - holdProgress)
-                        translationX = wavy.dx * motionScale
-                        translationY = wavy.dy * motionScale
-                        scaleX = holdScale
-                        scaleY = holdScale
+                            (1f - holdProg)
+                        if (motionScale > 0.0001f) {
+                            val wavy = SearchWavyMotion.computeOffset(
+                                index = shapeIndex,
+                                timeSeconds = timeSecondsProvider(),
+                                maxRadiusPx = maxRadiusPx,
+                                seed = seed
+                            )
+                            translationX = wavy.dx * motionScale
+                            translationY = wavy.dy * motionScale
+                        } else {
+                            translationX = 0f
+                            translationY = 0f
+                        }
+                        val scale = pressScaleAnim.value
+                        scaleX = scale
+                        scaleY = scale
                     }
             ) {
                 SearchRotatingShapeContent(
@@ -974,9 +1078,8 @@ private fun SearchAppItem(
                     containerColor = containerColor,
                     monochromeIcons = monochromeIcons,
                     searchMode = searchMode,
-                    isHeld = isHeld,
-                    holdProgress = holdProgress,
-                    sharedRotationDegrees = sharedRotationDegrees
+                    holdProgressProvider = holdProgressProvider,
+                    sharedRotationDegreesProvider = sharedRotationDegreesProvider
                 )
 
                 if (showPinnedDot) {
@@ -1030,14 +1133,17 @@ private fun BoxScope.SearchRotatingShapeContent(
     containerColor: Color,
     monochromeIcons: Boolean,
     searchMode: SearchMode,
-    isHeld: Boolean,
-    holdProgress: Float,
-    sharedRotationDegrees: Float
+    holdProgressProvider: () -> Float,
+    sharedRotationDegreesProvider: () -> Float
 ) {
-    val rotationDeg = computeSharedPackageRotationDegrees(
-        packageName = packageName,
-        sharedRotationDegrees = sharedRotationDegrees
-    )
+    val rotationDegreesProvider = remember(packageName, sharedRotationDegreesProvider) {
+        {
+            computeSharedPackageRotationDegrees(
+                packageName = packageName,
+                sharedRotationDegrees = sharedRotationDegreesProvider()
+            )
+        }
+    }
     ExpressiveAppIcon(
         icon = icon,
         label = label,
@@ -1045,15 +1151,15 @@ private fun BoxScope.SearchRotatingShapeContent(
         size = shapeSize,
         containerColor = containerColor,
         iconSize = SEARCH_INNER_ICON_SIZE,
-        shapeRotationDegrees = rotationDeg,
+        shapeRotationDegreesProvider = rotationDegreesProvider,
         monochrome = monochromeIcons
     )
-    if (searchMode == SearchMode.NORMAL && (isHeld || holdProgress > 0f)) {
+    if (searchMode == SearchMode.NORMAL) {
         ShapeProgressRing(
             shapeIndex = shapeIndex,
-            progress = holdProgress,
+            progressProvider = holdProgressProvider,
             strokeWidth = 4.dp,
-            rotationDegrees = rotationDeg,
+            rotationDegreesProvider = rotationDegreesProvider,
             modifier = Modifier.matchParentSize()
         )
     }

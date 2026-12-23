@@ -16,13 +16,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,14 +43,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.madebykozo.driftlauncher.model.StatusSnapshot
@@ -68,6 +69,7 @@ private const val TopPillEditToggleInMs = 200
 
 private val TopPillHeight = 40.dp
 private val TopPillCornerRadius = 20.dp
+private val TopPillShape = RoundedCornerShape(TopPillCornerRadius)
 private val TopPillStatusMinWidth = 160.dp
 private val TopPillPanelEditMinWidth = 92.dp
 private val TopPillSettingsMinWidth = 114.dp
@@ -89,7 +91,7 @@ fun TopLeftMorphPill(
     }
 
     val isVisible = mode != TopPillMode.HIDDEN
-    val pillAlpha by animateFloatAsState(
+    val pillAlphaState = animateFloatAsState(
         targetValue = if (isVisible) 1f else 0f,
         animationSpec = tween(
             durationMillis = TopPillMorphDurationMs,
@@ -97,7 +99,7 @@ fun TopLeftMorphPill(
         ),
         label = "topLeftPillAlpha"
     )
-    val pillScale by animateFloatAsState(
+    val pillScaleState = animateFloatAsState(
         targetValue = if (isVisible) 1f else 0.86f,
         animationSpec = tween(
             durationMillis = TopPillMorphDurationMs,
@@ -204,7 +206,7 @@ fun TopLeftMorphPill(
         TopPillMode.HIDDEN -> statusWidthDp
     }
 
-    val animatedWidth by animateDpAsState(
+    val animatedWidthState = animateDpAsState(
         targetValue = targetWidthDp,
         animationSpec = tween(
             durationMillis = TopPillMorphDurationMs,
@@ -212,24 +214,8 @@ fun TopLeftMorphPill(
         ),
         label = "topLeftPillWidth"
     )
-    val animatedHeight by animateDpAsState(
-        targetValue = TopPillHeight,
-        animationSpec = tween(
-            durationMillis = TopPillMorphDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "topLeftPillHeight"
-    )
-    val animatedCornerRadius by animateDpAsState(
-        targetValue = TopPillCornerRadius,
-        animationSpec = tween(
-            durationMillis = TopPillMorphDurationMs,
-            easing = FastOutSlowInEasing
-        ),
-        label = "topLeftPillCornerRadius"
-    )
 
-    val statusBaseAlpha by animateFloatAsState(
+    val statusModeAlphaState = animateFloatAsState(
         targetValue = if (lastVisibleMode == TopPillMode.STATUS) 1f else 0f,
         animationSpec = if (lastVisibleMode == TopPillMode.STATUS) {
             tween(
@@ -245,7 +231,7 @@ fun TopLeftMorphPill(
         },
         label = "topLeftPillStatusAlpha"
     )
-    val panelEditBaseAlpha by animateFloatAsState(
+    val panelEditModeAlphaState = animateFloatAsState(
         targetValue = if (lastVisibleMode == TopPillMode.PANEL_EDIT) 1f else 0f,
         animationSpec = if (lastVisibleMode == TopPillMode.PANEL_EDIT) {
             tween(
@@ -261,7 +247,7 @@ fun TopLeftMorphPill(
         },
         label = "topLeftPillPanelEditAlpha"
     )
-    val settingsBaseAlpha by animateFloatAsState(
+    val settingsModeAlphaState = animateFloatAsState(
         targetValue = if (lastVisibleMode == TopPillMode.SETTINGS) 1f else 0f,
         animationSpec = if (lastVisibleMode == TopPillMode.SETTINGS) {
             tween(
@@ -278,7 +264,7 @@ fun TopLeftMorphPill(
         label = "topLeftPillSettingsAlpha"
     )
 
-    val editStateAlpha by animateFloatAsState(
+    val editStateAlphaState = animateFloatAsState(
         targetValue = if (!isPanelEditMode) 1f else 0f,
         animationSpec = if (!isPanelEditMode) {
             tween(
@@ -294,7 +280,7 @@ fun TopLeftMorphPill(
         },
         label = "topLeftPillEditLabelAlpha"
     )
-    val doneStateAlpha by animateFloatAsState(
+    val doneStateAlphaState = animateFloatAsState(
         targetValue = if (isPanelEditMode) 1f else 0f,
         animationSpec = if (isPanelEditMode) {
             tween(
@@ -310,11 +296,6 @@ fun TopLeftMorphPill(
         },
         label = "topLeftPillDoneLabelAlpha"
     )
-
-    // Gate incoming content visibility on container width readiness so expanding never reveals clipped text.
-    val statusAlpha = statusBaseAlpha * computeWidthReadiness(animatedWidth, statusWidthDp)
-    val panelEditAlpha = panelEditBaseAlpha * computeWidthReadiness(animatedWidth, panelEditWidthDp)
-    val settingsAlpha = settingsBaseAlpha * computeWidthReadiness(animatedWidth, settingsWidthDp)
 
     val colorScheme = MaterialTheme.colorScheme
     val isEditHighlighted = lastVisibleMode == TopPillMode.PANEL_EDIT && isPanelEditMode
@@ -371,8 +352,6 @@ fun TopLeftMorphPill(
         TopPillMode.HIDDEN -> ""
     }
 
-    val pillShape = RoundedCornerShape(animatedCornerRadius)
-
     Box(
         modifier = modifier
             .windowInsetsPadding(
@@ -382,22 +361,28 @@ fun TopLeftMorphPill(
             )
             .padding(start = 16.dp, top = 12.dp)
             .graphicsLayer {
-                alpha = pillAlpha
-                scaleX = pillScale
-                scaleY = pillScale
+                alpha = pillAlphaState.value
+                val s = pillScaleState.value
+                scaleX = s
+                scaleY = s
             },
         contentAlignment = Alignment.TopStart
     ) {
         Surface(
-            shape = pillShape,
+            shape = TopPillShape,
             color = containerColor,
             contentColor = contentColor,
             border = BorderStroke(1.dp, borderColor),
             tonalElevation = 1.dp,
             shadowElevation = if (isVisible) 2.dp else 0.dp,
-            modifier = Modifier
-                .width(animatedWidth)
-                .height(animatedHeight)
+            modifier = Modifier.layout { measurable, _ ->
+                val widthPx = animatedWidthState.value.roundToPx().coerceAtLeast(0)
+                val heightPx = TopPillHeight.roundToPx().coerceAtLeast(0)
+                val placeable = measurable.measure(Constraints.fixed(widthPx, heightPx))
+                layout(widthPx, heightPx) {
+                    placeable.placeRelative(0, 0)
+                }
+            }
         ) {
             val interactionModifier = if (isClickable) {
                 Modifier
@@ -426,169 +411,179 @@ fun TopLeftMorphPill(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(pillShape)
+                    .clip(TopPillShape)
                     .then(interactionModifier),
                 contentAlignment = Alignment.Center
             ) {
-                if (statusAlpha > 0.01f) {
-                    val mutedTint = contentColor.copy(alpha = 0.65f)
+                val mutedTint = contentColor.copy(alpha = 0.65f)
+                val metaContentColor = contentColor.copy(alpha = 0.9f)
+
+                // Gate incoming content visibility on container width readiness inside graphicsLayer
+                // so expanding/shrinking never reveals clipped text and triggers zero recompositions.
+                Row(
+                    modifier = Modifier
+                        .clearAndSetSemantics {}
+                        .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer {
+                            alpha = statusModeAlphaState.value *
+                                computeWidthReadiness(animatedWidthState.value, statusWidthDp)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = statusSnapshot.timeText,
+                        style = timeTextStyle,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                    Text(
+                        text = "·",
+                        style = separatorTextStyle,
+                        color = mutedTint,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
                     Row(
-                        modifier = Modifier
-                            .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
-                            .padding(horizontal = 14.dp)
-                            .graphicsLayer { alpha = statusAlpha },
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = statusSnapshot.timeText,
-                            style = timeTextStyle,
-                            color = contentColor,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Clip
-                        )
-                        Text(
-                            text = "·",
-                            style = separatorTextStyle,
-                            color = mutedTint,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Clip
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.BatteryStd,
-                                contentDescription = null,
-                                tint = mutedTint,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = batteryText,
-                                style = metaTextStyle,
-                                color = contentColor.copy(alpha = 0.9f),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip
-                            )
-                        }
-                        Text(
-                            text = "·",
-                            style = separatorTextStyle,
-                            color = mutedTint,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Clip
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Notifications,
-                                contentDescription = null,
-                                tint = if (clampedNotifs > 0) {
-                                    colorScheme.primary
-                                } else {
-                                    mutedTint
-                                },
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = notifText,
-                                style = metaTextStyle,
-                                color = contentColor.copy(alpha = 0.9f),
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip
-                            )
-                        }
-                    }
-                }
-
-                if (panelEditAlpha > 0.01f) {
-                    val editCombinedAlpha = panelEditAlpha * editStateAlpha
-                    if (editCombinedAlpha > 0.01f) {
-                        Row(
-                            modifier = Modifier
-                                .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
-                                .padding(horizontal = 14.dp)
-                                .graphicsLayer { alpha = editCombinedAlpha },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = null,
-                                tint = contentColor,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Text(
-                                text = "Edit",
-                                style = timeTextStyle,
-                                color = contentColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip
-                            )
-                        }
-                    }
-
-                    val doneCombinedAlpha = panelEditAlpha * doneStateAlpha
-                    if (doneCombinedAlpha > 0.01f) {
-                        Row(
-                            modifier = Modifier
-                                .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
-                                .padding(horizontal = 14.dp)
-                                .graphicsLayer { alpha = doneCombinedAlpha },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = contentColor,
-                                modifier = Modifier.size(17.dp)
-                            )
-                            Text(
-                                text = "Done",
-                                style = timeTextStyle,
-                                color = contentColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Clip
-                            )
-                        }
-                    }
-                }
-
-                if (settingsAlpha > 0.01f) {
-                    Row(
-                        modifier = Modifier
-                            .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
-                            .padding(horizontal = 14.dp)
-                            .graphicsLayer { alpha = settingsAlpha },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Settings,
+                            imageVector = Icons.Rounded.BatteryStd,
                             contentDescription = null,
-                            tint = contentColor,
-                            modifier = Modifier.size(18.dp)
+                            tint = mutedTint,
+                            modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Settings",
-                            style = timeTextStyle,
-                            color = contentColor,
+                            text = batteryText,
+                            style = metaTextStyle,
+                            color = metaContentColor,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Clip
                         )
                     }
+                    Text(
+                        text = "·",
+                        style = separatorTextStyle,
+                        color = mutedTint,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Notifications,
+                            contentDescription = null,
+                            tint = if (clampedNotifs > 0) {
+                                colorScheme.primary
+                            } else {
+                                mutedTint
+                            },
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = notifText,
+                            style = metaTextStyle,
+                            color = metaContentColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clearAndSetSemantics {}
+                        .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer {
+                            val panelEditAlpha = panelEditModeAlphaState.value *
+                                computeWidthReadiness(animatedWidthState.value, panelEditWidthDp)
+                            alpha = panelEditAlpha * editStateAlphaState.value
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "Edit",
+                        style = timeTextStyle,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clearAndSetSemantics {}
+                        .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer {
+                            val panelEditAlpha = panelEditModeAlphaState.value *
+                                computeWidthReadiness(animatedWidthState.value, panelEditWidthDp)
+                            alpha = panelEditAlpha * doneStateAlphaState.value
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "Done",
+                        style = timeTextStyle,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .clearAndSetSemantics {}
+                        .wrapContentWidth(unbounded = true, align = Alignment.CenterHorizontally)
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer {
+                            alpha = settingsModeAlphaState.value *
+                                computeWidthReadiness(animatedWidthState.value, settingsWidthDp)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Settings",
+                        style = timeTextStyle,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
                 }
             }
         }

@@ -7,8 +7,8 @@ Drift Launcher is a minimalist, intentional Android home launcher built with Kot
 ### Identity & Versioning
 - **`applicationId`**: `com.madebykozo.driftlauncher` — **never change** (breaking this breaks Android package identity and upgrades).
 - **`namespace`**: `com.madebykozo.driftlauncher`
-- **`versionCode`**: `6` for `v0.1.0-alpha.6` (started at `1`; **strictly increment by `+1`** on every release).
-- **`versionName`**: `"0.1.0-alpha.6"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
+- **`versionCode`**: `7` for `v0.1.0-alpha.7` (started at `1`; **strictly increment by `+1`** on every release).
+- **`versionName`**: `"0.1.0-alpha.7"` for this release (semantic versioning; `-alpha`, `-beta`, `-rc` suffixes are treated as prereleases by CI).
 
 ### SDK & Toolchain Targets
 - **`minSdk = 26`** — do not lower or raise without an explicit user request.
@@ -38,8 +38,8 @@ CI generates `dist/meta.json` directly from Gradle's `output-metadata.json` and 
 ```json
 {
   "packageName": "com.madebykozo.driftlauncher",
-  "versionCode": 6,
-  "versionName": "0.1.0-alpha.6",
+  "versionCode": 7,
+  "versionName": "0.1.0-alpha.7",
   "buildType": "debug"
 }
 ```

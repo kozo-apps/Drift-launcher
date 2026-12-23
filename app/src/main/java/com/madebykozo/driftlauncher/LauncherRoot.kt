@@ -21,6 +21,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,7 +110,13 @@ fun LauncherRoot(
         initialValue = LauncherSettings()
     )
     val allApps by appRepository.installedAppsFlow.collectAsStateWithLifecycle()
+    val iconCacheVersion by appRepository.iconCacheVersion.collectAsStateWithLifecycle()
     val rawNotificationCount by LauncherNotificationListener.activeNotificationCount.collectAsStateWithLifecycle()
+
+    // Recreated only when background icon pre-caching finishes a batch so screens pick up ready ImageBitmaps cleanly.
+    val getAppIcon = remember(appRepository, iconCacheVersion) {
+        { packageName: String -> appRepository.getAppIcon(packageName) }
+    }
 
     var isActivityResumed by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
@@ -128,8 +135,10 @@ fun LauncherRoot(
         }
     }
 
-    // Single root-level continuous rotation clock shared between HomeScreen and SearchScreen for zero-jump continuity.
-    var sharedRotationDegrees by remember { mutableFloatStateOf(0f) }
+    // Single root-level continuous rotation clock held in a state object (never read in LauncherRoot composition)
+    // and passed down as a lambda so LauncherRoot never recomposes at 60-90 FPS.
+    val sharedRotationDegreesState = remember { mutableFloatStateOf(0f) }
+    val sharedRotationDegreesProvider = remember { { sharedRotationDegreesState.floatValue } }
     LaunchedEffect(Unit) {
         var lastFrameNanos = 0L
         while (isActive) {
@@ -137,8 +146,8 @@ fun LauncherRoot(
                 if (lastFrameNanos != 0L) {
                     val dtSeconds = ((frameNanos - lastFrameNanos) / 1_000_000_000f)
                         .coerceIn(0f, 0.1f)
-                    sharedRotationDegrees =
-                        (sharedRotationDegrees + dtSeconds * SHARED_ROTATION_DEG_PER_SECOND) % 360f
+                    sharedRotationDegreesState.floatValue =
+                        (sharedRotationDegreesState.floatValue + dtSeconds * SHARED_ROTATION_DEG_PER_SECOND) % 360f
                 }
                 lastFrameNanos = frameNanos
             }
@@ -282,14 +291,22 @@ fun LauncherRoot(
         }
     }
 
-    // Shared DotGridBackground touch-warp state driven by HomeScreen and SearchScreen.
-    var touchWarpPosition by remember { mutableStateOf<Offset?>(null) }
-    var touchWarpIntensity by remember { mutableFloatStateOf(0f) }
+    // Shared DotGridBackground touch-warp state kept in state holders (never read in LauncherRoot composition).
+    val touchWarpPositionState = remember { mutableStateOf<Offset?>(null) }
+    val touchWarpIntensityState = remember { mutableFloatStateOf(0f) }
+    val touchWarpPositionProvider = remember { { touchWarpPositionState.value } }
+    val touchWarpIntensityProvider = remember { { touchWarpIntensityState.floatValue } }
+    val onTouchWarpChanged = remember {
+        { position: Offset?, intensity: Float ->
+            touchWarpPositionState.value = position
+            touchWarpIntensityState.floatValue = intensity
+        }
+    }
 
     LaunchedEffect(isSettingsOpen, pendingChallenge) {
         if (isSettingsOpen || pendingChallenge != null) {
-            touchWarpPosition = null
-            touchWarpIntensity = 0f
+            touchWarpPositionState.value = null
+            touchWarpIntensityState.floatValue = 0f
         }
     }
 
@@ -297,7 +314,7 @@ fun LauncherRoot(
     val floatingPhysicsEngine = remember { FloatingPhysicsEngine() }
     val navBarDriftController = remember { NavBarDriftController() }
     var navBarBounds by remember { mutableStateOf<NavBarBounds?>(null) }
-    var navBarState by remember {
+    val navBarStateHolder = remember {
         mutableStateOf(
             NavBarDriftState(
                 searchCenterX = 0f,
@@ -309,14 +326,29 @@ fun LauncherRoot(
             )
         )
     }
+    val navBarStateProvider = remember { { navBarStateHolder.value } }
+    val searchCenterXPxProvider = remember {
+        { navBarStateHolder.value.searchCenterX.takeIf { it > 0f } }
+    }
     var isPillPressed by remember { mutableStateOf(false) }
     var isSearchBarPressed by remember { mutableStateOf(false) }
 
     val navSideMarginPx = with(density) { 16.dp.toPx() }
     val navMinGapPx = with(density) { 12.dp.toPx() }
 
-    val widgetPageFraction =
-        (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction)).coerceIn(0f, 1f)
+    // Defer pager offset fraction reads into a lambda + derivedStateOf so swiping never recomposes LauncherRoot per frame.
+    val widgetPageFractionProvider = remember(pagerState) {
+        {
+            (1f - (pagerState.currentPage + pagerState.currentPageOffsetFraction)).coerceIn(0f, 1f)
+        }
+    }
+    val isLeavingHomePage by remember(pagerState) {
+        derivedStateOf {
+            pagerState.currentPage != PAGE_HOME ||
+                pagerState.isScrollInProgress ||
+                widgetPageFractionProvider() > 0.01f
+        }
+    }
 
     val isSearchClosing = !isSearchOpen && isSearchOverlayMounted
     val isHomePhysicsPaused = isSearchOpen ||
@@ -324,9 +356,7 @@ fun LauncherRoot(
         isSettingsOpen ||
         showWidgetPicker ||
         pendingChallenge != null ||
-        pagerState.currentPage != PAGE_HOME ||
-        pagerState.isScrollInProgress ||
-        widgetPageFraction > 0.01f ||
+        isLeavingHomePage ||
         !isActivityResumed
 
     val isNavDriftPaused = isHomePhysicsPaused || isPillPressed || isSearchBarPressed
@@ -334,7 +364,7 @@ fun LauncherRoot(
 
     LaunchedEffect(navBarBounds) {
         val bounds = navBarBounds ?: return@LaunchedEffect
-        navBarState = navBarDriftController.initialize(bounds)
+        navBarStateHolder.value = navBarDriftController.initialize(bounds)
     }
 
     LaunchedEffect(isNavDriftPaused) {
@@ -344,7 +374,7 @@ fun LauncherRoot(
     LaunchedEffect(navBarBounds, isNavDriftPaused) {
         val bounds = navBarBounds ?: return@LaunchedEffect
         if (isNavDriftPaused) {
-            navBarState = navBarDriftController.currentState()
+            navBarStateHolder.value = navBarDriftController.currentState()
             return@LaunchedEffect
         }
         var lastFrameNanos = 0L
@@ -356,7 +386,7 @@ fun LauncherRoot(
                     ((frameNanos - lastFrameNanos) / 1_000_000L).coerceIn(0L, MAX_PHYSICS_FRAME_DELTA_MS)
                 }
                 lastFrameNanos = frameNanos
-                navBarState = navBarDriftController.step(
+                navBarStateHolder.value = navBarDriftController.step(
                     deltaMs = deltaMs,
                     bounds = bounds,
                     aggressiveness = latestAggressiveness,
@@ -374,8 +404,8 @@ fun LauncherRoot(
             isPanelEditMode = false
             isSettingsOpen = false
             closeSearchImmediately()
-            touchWarpPosition = null
-            touchWarpIntensity = 0f
+            touchWarpPositionState.value = null
+            touchWarpIntensityState.floatValue = 0f
             if (pagerState.currentPage != PAGE_HOME) {
                 pagerState.animateScrollToPage(PAGE_HOME)
             }
@@ -475,11 +505,11 @@ fun LauncherRoot(
         val hideFloatingAppsForSearch = (isSearchOpen || isSearchOverlayMounted) && !isSettingsOpen
 
         Box(modifier = Modifier.fillMaxSize()) {
-            // Shared full-screen sparse dim dot-grid + wandering line background.
+            // Shared full-screen cached sparse dim dot-grid + zero-allocation wandering line background.
             DotGridBackground(
                 isDarkTheme = darkTheme,
-                touchPosition = touchWarpPosition,
-                warpIntensity = touchWarpIntensity,
+                touchPositionProvider = touchWarpPositionProvider,
+                warpIntensityProvider = touchWarpIntensityProvider,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -527,9 +557,9 @@ fun LauncherRoot(
                         monochromeIcons = settings.monochromeIcons,
                         isFullScreen = settings.isFullScreen,
                         hideFloatingAppsForSearch = hideFloatingAppsForSearch,
-                        sharedRotationDegrees = sharedRotationDegrees,
+                        sharedRotationDegreesProvider = sharedRotationDegreesProvider,
                         haptics = haptics,
-                        navBarState = navBarState,
+                        navBarStateProvider = navBarStateProvider,
                         onNavBarMetricsChanged = { containerWidthPx, searchWidthPx, pillWidthPx ->
                             if (containerWidthPx > 0f && searchWidthPx > 0f && pillWidthPx > 0f) {
                                 val nextBounds = NavBarBounds(
@@ -545,14 +575,11 @@ fun LauncherRoot(
                             }
                         },
                         onNavBarPressChanged = { pressed -> isPillPressed = pressed },
-                        onTouchWarpChanged = { position, intensity ->
-                            touchWarpPosition = position
-                            touchWarpIntensity = intensity
-                        },
+                        onTouchWarpChanged = onTouchWarpChanged,
                         onHomeAppPositionsChanged = { positions ->
                             homeAppPositions = positions
                         },
-                        getAppIcon = appRepository::getAppIcon,
+                        getAppIcon = getAppIcon,
                         onLaunchFloatingApp = ::launchWithFriction,
                         onLaunchEssentialApp = { app -> appRepository.launchApp(app) },
                         onOpenSettings = { isSettingsOpen = true },
@@ -574,9 +601,9 @@ fun LauncherRoot(
                     cachedImeHeightPx = settings.cachedImeHeightPx,
                     monochromeIcons = settings.monochromeIcons,
                     isSearchRiseSettled = isSearchRiseSettled,
-                    sharedRotationDegrees = sharedRotationDegrees,
+                    sharedRotationDegreesProvider = sharedRotationDegreesProvider,
                     haptics = haptics,
-                    getAppIcon = appRepository::getAppIcon,
+                    getAppIcon = getAppIcon,
                     isAppUninstallable = appRepository::isUninstallable,
                     onAppTap = ::launchWithFriction,
                     onUninstallApp = { app ->
@@ -597,10 +624,7 @@ fun LauncherRoot(
                             }
                         }
                     },
-                    onTouchWarpChanged = { position, intensity ->
-                        touchWarpPosition = position
-                        touchWarpIntensity = intensity
-                    },
+                    onTouchWarpChanged = onTouchWarpChanged,
                     onSearchCloseAnimationFinished = {
                         if (!isSearchOpen) {
                             isSearchOverlayMounted = false
@@ -631,8 +655,8 @@ fun LauncherRoot(
             if (!isSettingsOpen) {
                 MorphingActionBar(
                     mode = morphBarMode,
-                    widgetPageFraction = widgetPageFraction,
-                    searchCenterXPx = navBarState.searchCenterX.takeIf { it > 0f },
+                    widgetPageFractionProvider = widgetPageFractionProvider,
+                    searchCenterXPxProvider = searchCenterXPxProvider,
                     hasWidgets = hasWidgets,
                     isOnPanelPage = isOnPanelPage,
                     panelEntryTick = panelEntryTick,
@@ -683,7 +707,7 @@ fun LauncherRoot(
                     resolvedEssentialPackages = resolvedEssentialPackages,
                     hasUsageAccess = hasUsageAccess,
                     hasNotificationAccess = hasNotificationAccess,
-                    getAppIcon = appRepository::getAppIcon,
+                    getAppIcon = getAppIcon,
                     onBack = { isSettingsOpen = false },
                     onThemeModeChange = { mode ->
                         scope.launch { preferences.setThemeMode(mode) }
